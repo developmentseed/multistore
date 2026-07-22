@@ -1727,7 +1727,10 @@ fn is_copy_forward_header(name: &str) -> bool {
             | "x-amz-copy-source-if-modified-since"
             | "x-amz-copy-source-if-unmodified-since"
     ) || name.starts_with("x-amz-meta-")
+        // Destination SSE (incl. SSE-C `-customer-*`, encrypting the copy).
         || name.starts_with("x-amz-server-side-encryption")
+        // Source SSE-C (`-customer-*`, decrypting an SSE-C-encrypted source).
+        || name.starts_with("x-amz-copy-source-server-side-encryption")
 }
 
 impl<B, R, C> Dispatch for ProxyGateway<B, R, C>
