@@ -32,6 +32,8 @@ Lint levels live in `[workspace.lints]` in the root `Cargo.toml`; every crate op
 
 The minimum supported Rust version is declared as `rust-version` in the root `Cargo.toml`. It is set by the dependency tree; raise it only when a dependency forces it.
 
+When adding a workspace crate, give its `[workspace.dependencies]` entry a `version` pin (cargo requires one to publish a path dependency) and end the line with `# x-release-please-version`, as the existing entries do. That comment is what the release PR keys on; without it the new crate's pin is left behind at the old version.
+
 ## Release Process
 
 ### Publishable Crates
