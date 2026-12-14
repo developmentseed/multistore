@@ -48,7 +48,8 @@ pub enum HandlerAction {
     Forward(ForwardRequest),
     /// The handler needs the request body to continue (multipart operations).
     /// The runtime should materialize the body and call `handle_with_body`.
-    NeedsBody(PendingRequest),
+    /// Boxed: `PendingRequest` is far larger than the other variants.
+    NeedsBody(Box<PendingRequest>),
 }
 
 /// A presigned URL request for the runtime to execute.
@@ -81,6 +82,28 @@ impl ForwardRequest {
     /// serve public objects.
     pub fn should_bypass_cache(&self) -> bool {
         self.method == Method::HEAD || self.headers.contains_key(http::header::RANGE)
+    }
+
+    /// The `Accept-Encoding` the runtime should send the backend, if any.
+    ///
+    /// Reads ask for the stored encoding as-is. Object stores ignore the header
+    /// (S3 serves an object exactly as stored), but a runtime in front of them
+    /// may not: on Cloudflare, a subrequest without it has an object stored with
+    /// `Content-Encoding` (e.g. uploaded brotli-compressed) decoded before the
+    /// Worker sees it, so every client gets the uncompressed body with the
+    /// header dropped. With it, the encoded body passes through and the edge
+    /// decodes it only for clients whose `Accept-Encoding` can't take it.
+    /// Covers `br` and `gzip`, the encodings Cloudflare decodes for clients.
+    ///
+    /// Ranged reads get none: Cloudflare strips `Content-Encoding` from a `206`
+    /// either way, so the header gains nothing there and would only invite a
+    /// backend that compresses on request to return a compressed slice.
+    ///
+    /// Runtimes opt in by sending this on their backend request; only the
+    /// Cloudflare Workers backend does.
+    pub fn accept_encoding(&self) -> Option<&'static str> {
+        let read = matches!(self.method, Method::GET | Method::HEAD);
+        (read && !self.headers.contains_key(http::header::RANGE)).then_some("br, gzip")
     }
 }
 
@@ -262,6 +285,22 @@ pub struct RequestInfo<'a> {
     /// When `None`, `query` is used for both operation parsing and signature
     /// verification.
     pub signing_query: Option<&'a str>,
+    /// The `x-amz-copy-source` value rewritten into the gateway's bucket
+    /// namespace, for proxies that rewrite paths before dispatch.
+    ///
+    /// `CopyObject` names its source in a header, not the URL, so a proxy that
+    /// maps client paths onto internal bucket names (see
+    /// `multistore-path-mapping`) must map the copy-source too — otherwise the
+    /// source resolves as a client-facing name the registry has never heard of
+    /// and the copy fails with `NoSuchBucket`. The header itself is signed by
+    /// the client and must not be mutated, so the mapped value is passed
+    /// alongside it here: signature verification keeps using the original
+    /// header, while source resolution uses this value.
+    ///
+    /// Expects the same wire format as the header
+    /// (`[/]bucket/percent-encoded-key[?versionId=id]`). When `None`, the
+    /// `x-amz-copy-source` header is used as sent.
+    pub copy_source: Option<&'a str>,
     /// The form-encoded request body, for handlers that accept parameters in
     /// the body as well as the query string.
     ///
@@ -300,6 +339,7 @@ impl<'a> RequestInfo<'a> {
             params: Params::default(),
             signing_path: None,
             signing_query: None,
+            copy_source: None,
             form_body: None,
         }
     }
@@ -379,6 +419,13 @@ impl<'a> RequestInfo<'a> {
         self.signing_query = signing_query;
         self
     }
+
+    /// Set the namespace-rewritten `x-amz-copy-source` value for `CopyObject`.
+    /// See [`RequestInfo::copy_source`].
+    pub fn with_copy_source(mut self, copy_source: Option<&'a str>) -> Self {
+        self.copy_source = copy_source;
+        self
+    }
 }
 
 /// A pluggable handler that can intercept requests before proxy dispatch.
@@ -438,6 +485,32 @@ mod tests {
         // Full-object GET stays cacheable; writes don't match.
         assert!(!forward(Method::GET, None).should_bypass_cache());
         assert!(!forward(Method::PUT, None).should_bypass_cache());
+    }
+
+    #[test]
+    fn accept_encoding_on_reads_only() {
+        // Reads take the stored encoding as-is (see `accept_encoding`).
+        assert_eq!(
+            forward(Method::GET, None).accept_encoding(),
+            Some("br, gzip")
+        );
+        assert_eq!(
+            forward(Method::HEAD, None).accept_encoding(),
+            Some("br, gzip")
+        );
+        // Ranged reads gain nothing (Cloudflare strips `Content-Encoding` from
+        // 206s) and must not invite a backend to compress the slice.
+        assert_eq!(
+            forward(Method::GET, Some("bytes=0-9")).accept_encoding(),
+            None
+        );
+        assert_eq!(
+            forward(Method::HEAD, Some("bytes=0-9")).accept_encoding(),
+            None
+        );
+        // Writes return no body worth negotiating.
+        assert_eq!(forward(Method::PUT, None).accept_encoding(), None);
+        assert_eq!(forward(Method::POST, None).accept_encoding(), None);
     }
 
     #[test]
