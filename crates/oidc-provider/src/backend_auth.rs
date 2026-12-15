@@ -101,7 +101,7 @@ impl<H: HttpExchange> Middleware for AwsBackendAuth<H> {
             if bucket_config.option("auth_type") == Some("oidc") {
                 match bucket_config.backend_type {
                     BackendType::S3 => {
-                        let options = self.resolve_aws(bucket_config).await?;
+                        let options = self.resolve_aws(&bucket_config).await?;
                         ctx.bucket_config = Some(Cow::Owned(BucketConfig {
                             backend_options: options,
                             ..bucket_config.into_owned()
