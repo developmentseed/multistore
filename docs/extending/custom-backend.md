@@ -138,7 +138,7 @@ async fn send_raw(
 
 The `backend` module provides shared helpers:
 
-- **`create_builder(config)`** — Dispatches on `backend_type` ("s3", "az", "gcs"), iterates `backend_options` with `with_config()`, and returns a `StoreBuilder` that can be customized (e.g. inject an HTTP connector) before calling `.build()` or `.build_signer()`
+- **`create_builder(config)`** — Dispatches on the `BackendType` enum (`S3`, `Azure`, `Gcs`), iterates `backend_options` with `with_config()`, and returns a `StoreBuilder` that can be customized (e.g. inject an HTTP connector) before calling `.build()` or `.build_signer()`
 - **`build_signer(config)`** — Returns the appropriate signer: `object_store`'s built-in signer for authenticated backends, or `UnsignedUrlSigner` for anonymous backends
 
 These handle the multi-provider dispatch logic so your backend implementation only needs to provide the HTTP transport layer.
@@ -156,7 +156,12 @@ let backend = MyBackend::new(http_client);
 let gateway = ProxyGateway::new(backend, bucket_registry, cred_registry, domain)
     .with_router(router);
 
-// In your request handler, use handle_request for a two-variant match:
+// In your request handler, use handle_request for a two-variant match.
+// `path` must be the raw, percent-encoded request path (the form the client
+// signed) — SigV4 verification canonicalizes over it. If you decode the path
+// for routing, pass the encoded path separately via `.with_signing_path()`,
+// or keys containing escaped characters (e.g. a space → `%20`) fail with
+// SignatureDoesNotMatch.
 let req_info = RequestInfo::new(&method, &path, query.as_deref(), &headers, None);
 match gateway.handle_request(&req_info, body, |b| to_bytes(b)).await {
     GatewayResponse::Response(result) => {

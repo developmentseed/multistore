@@ -48,7 +48,8 @@ pub enum HandlerAction {
     Forward(ForwardRequest),
     /// The handler needs the request body to continue (multipart operations).
     /// The runtime should materialize the body and call `handle_with_body`.
-    NeedsBody(PendingRequest),
+    /// Boxed: `PendingRequest` is far larger than the other variants.
+    NeedsBody(Box<PendingRequest>),
 }
 
 /// A presigned URL request for the runtime to execute.
@@ -81,6 +82,28 @@ impl ForwardRequest {
     /// serve public objects.
     pub fn should_bypass_cache(&self) -> bool {
         self.method == Method::HEAD || self.headers.contains_key(http::header::RANGE)
+    }
+
+    /// The `Accept-Encoding` the runtime should send the backend, if any.
+    ///
+    /// Reads ask for the stored encoding as-is. Object stores ignore the header
+    /// (S3 serves an object exactly as stored), but a runtime in front of them
+    /// may not: on Cloudflare, a subrequest without it has an object stored with
+    /// `Content-Encoding` (e.g. uploaded brotli-compressed) decoded before the
+    /// Worker sees it, so every client gets the uncompressed body with the
+    /// header dropped. With it, the encoded body passes through and the edge
+    /// decodes it only for clients whose `Accept-Encoding` can't take it.
+    /// Covers `br` and `gzip`, the encodings Cloudflare decodes for clients.
+    ///
+    /// Ranged reads get none: Cloudflare strips `Content-Encoding` from a `206`
+    /// either way, so the header gains nothing there and would only invite a
+    /// backend that compresses on request to return a compressed slice.
+    ///
+    /// Runtimes opt in by sending this on their backend request; only the
+    /// Cloudflare Workers backend does.
+    pub fn accept_encoding(&self) -> Option<&'static str> {
+        let read = matches!(self.method, Method::GET | Method::HEAD);
+        (read && !self.headers.contains_key(http::header::RANGE)).then_some("br, gzip")
     }
 }
 
@@ -217,6 +240,11 @@ impl Params {
     }
 }
 
+/// Maximum form body size a runtime should collect into
+/// [`RequestInfo::form_body`]. STS `AssumeRoleWithWebIdentity` bodies are a
+/// JWT plus a few short parameters, so 64 KiB is generous.
+pub const FORM_BODY_MAX_BYTES: usize = 64 * 1024;
+
 /// Parsed request metadata passed to route handlers.
 pub struct RequestInfo<'a> {
     /// The HTTP method (GET, PUT, HEAD, etc.).
@@ -241,8 +269,15 @@ pub struct RequestInfo<'a> {
     /// The original path as seen by the client, used for SigV4 signature
     /// verification when the proxy rewrites paths before dispatch.
     ///
+    /// This **must** be the raw, percent-**encoded** path exactly as the client
+    /// sent (and signed) it — e.g. `/bucket/my%20key`, not the decoded
+    /// `/bucket/my key`. The SigV4 canonical URI is the encoded path, so a
+    /// decoded path (such as one that has been through `percent_decode`) will
+    /// fail with `SignatureDoesNotMatch` for any key containing an escaped
+    /// character (space, `#`, non-ASCII, …).
+    ///
     /// When `None`, `path` is used for both operation parsing and signature
-    /// verification.
+    /// verification — so if `path` is decoded, set this explicitly.
     pub signing_path: Option<&'a str>,
     /// The original query string as seen by the client, used for SigV4
     /// signature verification when the proxy rewrites query parameters.
@@ -250,6 +285,40 @@ pub struct RequestInfo<'a> {
     /// When `None`, `query` is used for both operation parsing and signature
     /// verification.
     pub signing_query: Option<&'a str>,
+    /// The `x-amz-copy-source` value rewritten into the gateway's bucket
+    /// namespace, for proxies that rewrite paths before dispatch.
+    ///
+    /// `CopyObject` names its source in a header, not the URL, so a proxy that
+    /// maps client paths onto internal bucket names (see
+    /// `multistore-path-mapping`) must map the copy-source too — otherwise the
+    /// source resolves as a client-facing name the registry has never heard of
+    /// and the copy fails with `NoSuchBucket`. The header itself is signed by
+    /// the client and must not be mutated, so the mapped value is passed
+    /// alongside it here: signature verification keeps using the original
+    /// header, while source resolution uses this value.
+    ///
+    /// Expects the same wire format as the header
+    /// (`[/]bucket/percent-encoded-key[?versionId=id]`). When `None`, the
+    /// `x-amz-copy-source` header is used as sent.
+    pub copy_source: Option<&'a str>,
+    /// The form-encoded request body, for handlers that accept parameters in
+    /// the body as well as the query string.
+    ///
+    /// AWS query-protocol operations (STS `AssumeRoleWithWebIdentity` in
+    /// particular) are sent by AWS SDKs as `POST` requests with an
+    /// `application/x-www-form-urlencoded` body instead of a query string, so
+    /// a body-blind dispatch can never serve unmodified SDK clients. Runtimes
+    /// that want SDK compatibility should collect the body of such requests
+    /// (see [`should_collect_form_body`](Self::should_collect_form_body)) and
+    /// attach it here via [`with_form_body`](Self::with_form_body).
+    ///
+    /// `Content-Type` is client-controlled, so a request carrying a form
+    /// content type is not necessarily an STS request — an S3 `POST`
+    /// (`CompleteMultipartUpload`, `DeleteObjects`) could be mislabeled.
+    /// Collecting the body must therefore never *consume* it: the runtime
+    /// must pass the same bytes downstream so a request that falls through
+    /// to the S3 pipeline is unaffected.
+    pub form_body: Option<&'a str>,
 }
 
 impl<'a> RequestInfo<'a> {
@@ -270,13 +339,72 @@ impl<'a> RequestInfo<'a> {
             params: Params::default(),
             signing_path: None,
             signing_query: None,
+            copy_source: None,
+            form_body: None,
         }
+    }
+
+    /// Attach a form-encoded request body for handlers that accept parameters
+    /// in the body (AWS query-protocol operations like STS). See
+    /// [`RequestInfo::form_body`].
+    pub fn with_form_body(mut self, form_body: Option<&'a str>) -> Self {
+        self.form_body = form_body;
+        self
+    }
+
+    /// Whether a runtime should collect this request's body into
+    /// [`form_body`](Self::form_body): a form-urlencoded `POST` (see
+    /// [`is_form_urlencoded_post`](Self::is_form_urlencoded_post)) whose
+    /// declared `Content-Length` is present, parseable, and within
+    /// [`FORM_BODY_MAX_BYTES`].
+    ///
+    /// The length gate bounds how much body a runtime buffers into memory on
+    /// an unauthenticated pre-dispatch path. A request with a missing or
+    /// oversized declared length cannot be a legitimate SDK STS request
+    /// (those always declare a small `Content-Length`), so runtimes leave its
+    /// body untouched and let it fall through rather than rejecting it.
+    pub fn should_collect_form_body(&self) -> bool {
+        self.is_form_urlencoded_post()
+            && self
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_some_and(|len| len <= FORM_BODY_MAX_BYTES)
+    }
+
+    /// Whether this request is a `POST` with an
+    /// `application/x-www-form-urlencoded` body — the shape AWS SDKs use for
+    /// query-protocol operations like STS `AssumeRoleWithWebIdentity`.
+    ///
+    /// The check ignores any `; charset=...` parameter on the content type.
+    /// `Content-Type` is client-controlled, so this does **not** prove the
+    /// request is STS — see [`form_body`](Self::form_body) for why collection
+    /// must not consume the body. Runtimes should gate collection on
+    /// [`should_collect_form_body`](Self::should_collect_form_body), which
+    /// also bounds the body size.
+    pub fn is_form_urlencoded_post(&self) -> bool {
+        self.method == Method::POST
+            && self
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| {
+                    v.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                })
+                .unwrap_or(false)
     }
 
     /// Set the original client-facing path for SigV4 signature verification.
     ///
     /// Use this when the proxy rewrites paths (e.g. path-mapping) so that
-    /// signature verification uses the path the client actually signed.
+    /// signature verification uses the path the client actually signed. Pass the
+    /// raw, percent-**encoded** path (`/bucket/my%20key`), not the decoded form
+    /// — see [`RequestInfo::signing_path`] for why.
     pub fn with_signing_path(mut self, signing_path: &'a str) -> Self {
         self.signing_path = Some(signing_path);
         self
@@ -289,6 +417,13 @@ impl<'a> RequestInfo<'a> {
     /// verification uses the query string the client actually signed.
     pub fn with_signing_query(mut self, signing_query: Option<&'a str>) -> Self {
         self.signing_query = signing_query;
+        self
+    }
+
+    /// Set the namespace-rewritten `x-amz-copy-source` value for `CopyObject`.
+    /// See [`RequestInfo::copy_source`].
+    pub fn with_copy_source(mut self, copy_source: Option<&'a str>) -> Self {
+        self.copy_source = copy_source;
         self
     }
 }
@@ -350,6 +485,32 @@ mod tests {
         // Full-object GET stays cacheable; writes don't match.
         assert!(!forward(Method::GET, None).should_bypass_cache());
         assert!(!forward(Method::PUT, None).should_bypass_cache());
+    }
+
+    #[test]
+    fn accept_encoding_on_reads_only() {
+        // Reads take the stored encoding as-is (see `accept_encoding`).
+        assert_eq!(
+            forward(Method::GET, None).accept_encoding(),
+            Some("br, gzip")
+        );
+        assert_eq!(
+            forward(Method::HEAD, None).accept_encoding(),
+            Some("br, gzip")
+        );
+        // Ranged reads gain nothing (Cloudflare strips `Content-Encoding` from
+        // 206s) and must not invite a backend to compress the slice.
+        assert_eq!(
+            forward(Method::GET, Some("bytes=0-9")).accept_encoding(),
+            None
+        );
+        assert_eq!(
+            forward(Method::HEAD, Some("bytes=0-9")).accept_encoding(),
+            None
+        );
+        // Writes return no body worth negotiating.
+        assert_eq!(forward(Method::PUT, None).accept_encoding(), None);
+        assert_eq!(forward(Method::POST, None).accept_encoding(), None);
     }
 
     #[test]
@@ -443,5 +604,74 @@ mod tests {
 
         let filtered = filter_response_headers(&headers);
         assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_is_form_urlencoded_post() {
+        let form = |ct: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("content-type", ct.parse().unwrap());
+            headers
+        };
+
+        let headers = form("application/x-www-form-urlencoded");
+        assert!(
+            RequestInfo::new(&Method::POST, "/", None, &headers, None).is_form_urlencoded_post()
+        );
+        // Charset parameter and casing are ignored.
+        let headers = form("Application/X-WWW-Form-Urlencoded; charset=UTF-8");
+        assert!(
+            RequestInfo::new(&Method::POST, "/", None, &headers, None).is_form_urlencoded_post()
+        );
+        // Wrong method.
+        let headers = form("application/x-www-form-urlencoded");
+        assert!(
+            !RequestInfo::new(&Method::GET, "/", None, &headers, None).is_form_urlencoded_post()
+        );
+        // Wrong content type (S3 batch delete is a POST with XML).
+        let headers = form("application/xml");
+        assert!(
+            !RequestInfo::new(&Method::POST, "/", None, &headers, None).is_form_urlencoded_post()
+        );
+        // No content type at all.
+        let headers = http::HeaderMap::new();
+        assert!(
+            !RequestInfo::new(&Method::POST, "/", None, &headers, None).is_form_urlencoded_post()
+        );
+    }
+
+    #[test]
+    fn test_should_collect_form_body() {
+        let form_headers = |content_length: Option<&str>| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                "content-type",
+                "application/x-www-form-urlencoded".parse().unwrap(),
+            );
+            if let Some(len) = content_length {
+                headers.insert("content-length", len.parse().unwrap());
+            }
+            headers
+        };
+        let collect = |headers: &http::HeaderMap| {
+            RequestInfo::new(&Method::POST, "/", None, headers, None).should_collect_form_body()
+        };
+
+        // Small and boundary declared lengths are collected.
+        assert!(collect(&form_headers(Some("1024"))));
+        assert!(collect(&form_headers(Some(
+            &FORM_BODY_MAX_BYTES.to_string()
+        ))));
+        // Oversized, missing, or unparseable Content-Length: leave the body
+        // alone — it cannot be a legitimate SDK STS request.
+        assert!(!collect(&form_headers(Some(
+            &(FORM_BODY_MAX_BYTES + 1).to_string()
+        ))));
+        assert!(!collect(&form_headers(None)));
+        assert!(!collect(&form_headers(Some("not-a-number"))));
+        // Not a form post at all.
+        let mut headers = form_headers(Some("1024"));
+        headers.insert("content-type", "application/xml".parse().unwrap());
+        assert!(!collect(&headers));
     }
 }

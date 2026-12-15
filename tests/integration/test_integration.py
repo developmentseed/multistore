@@ -9,6 +9,7 @@ Environment variables:
   ACTIONS_ID_TOKEN_REQUEST_URL: GitHub Actions OIDC endpoint (automatic in CI)
 """
 
+import gzip
 import os
 import uuid
 import xml.etree.ElementTree as ET
@@ -31,16 +32,8 @@ PROXY_URL = os.environ.get("PROXY_URL", "http://localhost:8787")
 # Helpers
 # ---------------------------------------------------------------------------
 
-def assume_role(role_arn: str, oidc_token: str) -> dict:
-    """Assume a role via the STS proxy and return parsed credentials."""
-    resp = requests.get(
-        f"{PROXY_URL}/.sts",
-        params={
-            "Action": "AssumeRoleWithWebIdentity",
-            "RoleArn": role_arn,
-            "WebIdentityToken": oidc_token,
-        },
-    )
+def _parse_sts_credentials(resp: requests.Response) -> dict:
+    """Parse an AssumeRoleWithWebIdentity XML response into a creds dict."""
     resp.raise_for_status()
     root = ET.fromstring(resp.text)
     creds_el = root.find(".//{*}Credentials")
@@ -58,6 +51,43 @@ def assume_role(role_arn: str, oidc_token: str) -> dict:
     }
 
 
+def assume_role(role_arn: str, oidc_token: str) -> dict:
+    """Assume a role via the STS proxy (query-string params) and return creds."""
+    return _parse_sts_credentials(
+        requests.get(
+            f"{PROXY_URL}/.sts",
+            params={
+                "Action": "AssumeRoleWithWebIdentity",
+                "RoleArn": role_arn,
+                "WebIdentityToken": oidc_token,
+            },
+        )
+    )
+
+
+def assume_role_form_post(role_arn: str, oidc_token: str) -> dict:
+    """Assume a role the way `aws-actions/configure-aws-credentials` (and every
+    AWS SDK's STS client) does: AssumeRoleWithWebIdentity parameters carried in
+    an `application/x-www-form-urlencoded` POST body, not the query string.
+
+    This is the drop-in SDK path enabled by the form-body parsing in PR #112.
+    `requests` form-encodes a `data=` dict and sets the content type, so this
+    reproduces the exact wire shape the action emits against the proxy.
+    """
+    return _parse_sts_credentials(
+        requests.post(
+            f"{PROXY_URL}/.sts",
+            data={
+                "Action": "AssumeRoleWithWebIdentity",
+                "Version": "2011-06-15",
+                "RoleArn": role_arn,
+                "RoleSessionName": "configure-aws-credentials-integration",
+                "WebIdentityToken": oidc_token,
+            },
+        )
+    )
+
+
 def s3_client(creds: dict):
     """Create an S3 client using the given credentials against the proxy."""
     return boto3.client(
@@ -68,6 +98,23 @@ def s3_client(creds: dict):
         aws_session_token=creds["SessionToken"],
         region_name="us-east-1",
         config=Config(s3={"addressing_style": "path"}),
+    )
+
+
+def sts_client(creds: dict):
+    """Create an STS client (assumed-role creds) pointed at the proxy endpoint.
+
+    Used to exercise GetCallerIdentity: botocore signs the call with SigV4 over
+    the temporary credentials, exactly as `aws-actions/configure-aws-credentials`
+    does when it validates the credentials it just assumed.
+    """
+    return boto3.client(
+        "sts",
+        endpoint_url=f"{PROXY_URL}/.sts",
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+        region_name="us-east-1",
     )
 
 
@@ -177,7 +224,10 @@ class TestStaticCredentialWrites:
         resp = client.get_object(Bucket="private-uploads", Key=key)
         assert resp["ContentType"] == "application/json"
         assert resp["ContentDisposition"] == 'attachment; filename="report.json"'
-        assert resp["CacheControl"] == "max-age=3600"
+        # The Workers runtime appends `no-transform` to forwarded responses so
+        # Cloudflare doesn't re-encode the body; the stored directive survives.
+        directives = [d.strip() for d in resp["CacheControl"].split(",")]
+        assert directives == ["max-age=3600", "no-transform"]
 
         client.delete_object(Bucket="private-uploads", Key=key)
 
@@ -281,26 +331,241 @@ class TestStaticCredentialWrites:
 
         full.delete_object(Bucket="private-uploads", Key=denied_key)  # cleanup
 
-    def test_copy_object_rejected(self):
-        """Server-side copy (x-amz-copy-source) is rejected with 501
-        NotImplemented and does not create the destination."""
+    def test_copy_object_same_bucket(self):
+        """Server-side copy (x-amz-copy-source) within one bucket succeeds and
+        the destination has the source's content."""
         client = static_client()
         src = f"copy-src-{uuid.uuid4()}.txt"
         dst = f"copy-dst-{uuid.uuid4()}.txt"
-        client.put_object(Bucket="private-uploads", Key=src, Body=b"source")
-        with pytest.raises(ClientError) as exc:
-            client.copy_object(
-                Bucket="private-uploads",
-                Key=dst,
-                CopySource={"Bucket": "private-uploads", "Key": src},
-            )
-        assert exc.value.response["Error"]["Code"] == "NotImplemented", exc.value.response
-        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 501
-        # The destination must not have been created.
-        with pytest.raises(ClientError):
-            client.head_object(Bucket="private-uploads", Key=dst)
+        client.put_object(Bucket="private-uploads", Key=src, Body=b"source-bytes")
+        resp = client.copy_object(
+            Bucket="private-uploads",
+            Key=dst,
+            CopySource={"Bucket": "private-uploads", "Key": src},
+        )
+        assert resp["ResponseMetadata"]["HTTPStatusCode"] == 200
+        assert resp["CopyObjectResult"]["ETag"]
+        # The destination now exists with the copied bytes.
+        got = client.get_object(Bucket="private-uploads", Key=dst)
+        assert got["Body"].read() == b"source-bytes"
 
         client.delete_object(Bucket="private-uploads", Key=src)  # cleanup
+        client.delete_object(Bucket="private-uploads", Key=dst)
+
+    def test_copy_object_cross_bucket_same_store(self):
+        """A copy across two virtual buckets that resolve to the same backing
+        store (same endpoint/credentials) is a native same-store copy and
+        succeeds — the backend bucket names differing does not matter."""
+        client = static_client()
+        src = f"copy-src-{uuid.uuid4()}.txt"
+        dst = f"copy-dst-{uuid.uuid4()}.txt"
+        client.put_object(Bucket="public-data", Key=src, Body=b"cross-bucket")
+        resp = client.copy_object(
+            Bucket="private-uploads",
+            Key=dst,
+            CopySource={"Bucket": "public-data", "Key": src},
+        )
+        assert resp["ResponseMetadata"]["HTTPStatusCode"] == 200
+        got = client.get_object(Bucket="private-uploads", Key=dst)
+        assert got["Body"].read() == b"cross-bucket"
+
+        client.delete_object(Bucket="public-data", Key=src)  # cleanup
+        client.delete_object(Bucket="private-uploads", Key=dst)
+
+
+# ---------------------------------------------------------------------------
+# Conditional writes
+# ---------------------------------------------------------------------------
+
+class TestConditionalWrites:
+    """Conditional-write preconditions (`If-Match` / `If-None-Match`) on PutObject.
+
+    boto3's `put_object` streams the body as `aws-chunked`, so these exercise
+    the header-signed streaming forward path (the one AWS SDKs actually use)
+    end-to-end against MinIO, which enforces the precondition and returns 412.
+    This is the compare-and-swap native Zarr/Icechunk writers rely on to keep
+    concurrent commits from clobbering each other.
+    """
+
+    def test_if_none_match_star_blocks_overwrite(self):
+        """`If-None-Match: *` must fail with 412 when the object already exists,
+        and must NOT clobber the existing content (create-if-absent CAS)."""
+        client = static_client()
+        key = f"cond-inm-{uuid.uuid4()}.txt"
+        client.put_object(Bucket="private-uploads", Key=key, Body=b"original")
+
+        with pytest.raises(ClientError) as exc_info:
+            client.put_object(
+                Bucket="private-uploads",
+                Key=key,
+                Body=b"should-not-land",
+                IfNoneMatch="*",
+            )
+        assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        assert exc_info.value.response["Error"]["Code"] == "PreconditionFailed"
+
+        # The precondition failure must have left the original object intact.
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == b"original"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_if_none_match_star_allows_create(self):
+        """`If-None-Match: *` must succeed when the object does not yet exist."""
+        client = static_client()
+        key = f"cond-inm-new-{uuid.uuid4()}.txt"
+        client.put_object(
+            Bucket="private-uploads",
+            Key=key,
+            Body=b"fresh",
+            IfNoneMatch="*",
+        )
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == b"fresh"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_if_match_wrong_etag_rejected(self):
+        """A PUT with a wrong `If-Match` must fail with 412 and not overwrite."""
+        client = static_client()
+        key = f"cond-ifm-{uuid.uuid4()}.txt"
+        client.put_object(Bucket="private-uploads", Key=key, Body=b"original")
+
+        with pytest.raises(ClientError) as exc_info:
+            client.put_object(
+                Bucket="private-uploads",
+                Key=key,
+                Body=b"should-not-land",
+                IfMatch='"0000000000000000deadbeef00000000"',
+            )
+        assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        assert exc_info.value.response["Error"]["Code"] == "PreconditionFailed"
+
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == b"original"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_if_match_correct_etag_succeeds(self):
+        """A PUT whose `If-Match` equals the current ETag must succeed and
+        replace the object (the successful side of the compare-and-swap)."""
+        client = static_client()
+        key = f"cond-ifm-ok-{uuid.uuid4()}.txt"
+        put = client.put_object(Bucket="private-uploads", Key=key, Body=b"v1")
+        etag = put["ETag"]
+
+        client.put_object(
+            Bucket="private-uploads",
+            Key=key,
+            Body=b"v2",
+            IfMatch=etag,
+        )
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == b"v2"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def _complete_multipart(self, client, key: str, body: bytes, **complete_kwargs):
+        """Drive a low-level multipart upload, passing extra kwargs (e.g.
+        IfMatch/IfNoneMatch) to CompleteMultipartUpload.
+
+        If the completion fails (e.g. a 412 precondition), the MPU is left open
+        by the backend — abort it before propagating so repeated CI runs don't
+        accumulate stray incomplete uploads in the test bucket.
+        """
+        create = client.create_multipart_upload(Bucket="private-uploads", Key=key)
+        upload_id = create["UploadId"]
+        parts = []
+        # 5 MiB + remainder → at least two parts (S3 requires >=5 MiB per
+        # non-final part), forcing a real multipart completion.
+        chunks = [body[: 5 * MIB], body[5 * MIB :]]
+        for num, chunk in enumerate(chunks, start=1):
+            up = client.upload_part(
+                Bucket="private-uploads",
+                Key=key,
+                PartNumber=num,
+                UploadId=upload_id,
+                Body=chunk,
+            )
+            parts.append({"PartNumber": num, "ETag": up["ETag"]})
+        try:
+            return client.complete_multipart_upload(
+                Bucket="private-uploads",
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},
+                **complete_kwargs,
+            )
+        except ClientError:
+            client.abort_multipart_upload(
+                Bucket="private-uploads", Key=key, UploadId=upload_id
+            )
+            raise
+
+    def test_multipart_complete_if_none_match_star_blocks_overwrite(self):
+        """`If-None-Match: *` on CompleteMultipartUpload must fail with 412 when
+        the object exists — a large multipart write gets the same CAS guarantee
+        as a single-shot PutObject."""
+        client = static_client()
+        key = f"cond-mpu-inm-{uuid.uuid4()}.bin"
+        body = b"m" * (6 * MIB)
+        self._complete_multipart(client, key, body)  # object now exists
+
+        with pytest.raises(ClientError) as exc_info:
+            self._complete_multipart(client, key, body, IfNoneMatch="*")
+        assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        assert exc_info.value.response["Error"]["Code"] == "PreconditionFailed"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_multipart_complete_if_match_wrong_etag_rejected(self):
+        """A wrong `If-Match` on CompleteMultipartUpload must fail with 412."""
+        client = static_client()
+        key = f"cond-mpu-ifm-{uuid.uuid4()}.bin"
+        body = b"m" * (6 * MIB)
+        self._complete_multipart(client, key, body)  # object now exists
+
+        with pytest.raises(ClientError) as exc_info:
+            self._complete_multipart(
+                client,
+                key,
+                body,
+                IfMatch='"0000000000000000deadbeef00000000"',
+            )
+        assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        assert exc_info.value.response["Error"]["Code"] == "PreconditionFailed"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_upload_part_tolerates_leaked_precondition(self):
+        """`UploadPart` shares its `aws-chunked` forward list with the conditional
+        PutObject path. `If-Match`/`If-None-Match` don't apply to a part, and
+        boto3 can't even set them there, so the shared list is only safe if a
+        (hand-injected) precondition rides through the proxy's sign-and-forward
+        without breaking the upload — the backend ignores it.
+
+        Inject a *signed* `If-Match` on every UploadPart and assert the multipart
+        upload still completes intact. Locks in the shared-list assumption at the
+        proxy level (a regression here would surface as a signature/4xx failure).
+        """
+        client = static_client()
+        key = f"cond-part-leak-{uuid.uuid4()}.bin"
+
+        def inject_if_match(request, **kwargs):
+            # before-sign → the header is part of the client's SigV4 signature,
+            # mirroring a client that genuinely (if pointlessly) sent it.
+            request.headers["If-Match"] = '"0000000000000000deadbeef00000000"'
+
+        client.meta.events.register("before-sign.s3.UploadPart", inject_if_match)
+
+        # 6 MiB → two parts, forcing a real multipart upload.
+        self._complete_multipart(client, key, b"p" * (6 * MIB))
+        assert (
+            client.head_object(Bucket="private-uploads", Key=key)["ContentLength"]
+            == 6 * MIB
+        )
+
+        client.delete_object(Bucket="private-uploads", Key=key)
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +590,46 @@ class TestMultipartUploads:
         )
 
         client.upload_fileobj(BytesIO(body), "private-uploads", key, Config=config)
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == body
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    @pytest.mark.parametrize(
+        "key_stem",
+        [
+            # Hive-style partition path — data.source.coop#180.
+            "by_country/country_iso=ETH/ETH",
+            # The other chars the url crate leaves literal in paths but AWS
+            # strict-encodes when reconstructing the canonical URI. The
+            # object_store PathPart INVALID set (`*`, `%`, `~`, `#`, ...) is
+            # covered by the cross-path contract test
+            # (crates/core/tests/key_encoding_contract.rs) and by
+            # TestByteFaithfulKeys.
+            "specials !('):@+,;$&/part=2",
+        ],
+    )
+    def test_multipart_special_char_key_roundtrip(self, key_stem):
+        """Multipart to a key with chars outside the RFC 3986 unreserved set.
+
+        The raw-signed backend URL must percent-encode these or the backend
+        (AWS/MinIO) re-encodes them server-side and rejects the signature with
+        SignatureDoesNotMatch at CreateMultipartUpload.
+        """
+        client = static_client()
+        key = f"{key_stem}-{uuid.uuid4()}.bin"
+        body = b"special-key-payload!" * (6 * MIB // 20 + 1)
+        body = body[: 6 * MIB]  # 6 MiB → two parts, forces multipart
+        config = TransferConfig(
+            multipart_threshold=5 * MIB,
+            multipart_chunksize=5 * MIB,
+            max_concurrency=1,
+            use_threads=False,
+        )
+
+        client.upload_fileobj(BytesIO(body), "private-uploads", key, Config=config)
+        # Reading back through the presigned GET path proves both paths agree
+        # on what the key is.
         resp = client.get_object(Bucket="private-uploads", Key=key)
         assert resp["Body"].read() == body
 
@@ -391,6 +696,109 @@ class TestMultipartUploads:
                 UploadId=upload_id,
                 MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": "x"}]},
             )
+
+
+# ---------------------------------------------------------------------------
+# Byte-faithful keys
+# ---------------------------------------------------------------------------
+
+class TestByteFaithfulKeys:
+    """Keys with chars object_store's `Path::from` rewrites (`*`, `%`, `~`, ...)
+    must round-trip byte-faithfully through every path: the backend object
+    carries the exact requested key, and the presigned CRUD path and the
+    raw-signed multipart path agree on what that key is.
+    """
+
+    @staticmethod
+    def _backend_client():
+        """Direct MinIO client, bypassing the proxy, to inspect stored keys."""
+        return boto3.client(
+            "s3",
+            endpoint_url="http://localhost:9000",
+            aws_access_key_id="minioadmin",
+            aws_secret_access_key="minioadmin",
+            region_name="us-east-1",
+        )
+
+    def test_star_key_stored_byte_faithfully(self):
+        client = static_client()
+        prefix = f"faithful-{uuid.uuid4()}"
+        key = f"{prefix}/report*.pdf"
+
+        client.put_object(Bucket="private-uploads", Key=key, Body=b"star")
+
+        backend_keys = [
+            o["Key"]
+            for o in self._backend_client()
+            .list_objects_v2(Bucket="private-uploads", Prefix=prefix)
+            .get("Contents", [])
+        ]
+        assert backend_keys == [key], "backend object must carry the exact key"
+
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == b"star"
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+        assert (
+            client.list_objects_v2(Bucket="private-uploads", Prefix=prefix).get(
+                "KeyCount", 0
+            )
+            == 0
+        )
+
+    def test_percent_keys_are_distinct_objects(self):
+        # `100%.txt` and `100%25.txt` must never alias to one backend object.
+        client = static_client()
+        prefix = f"faithful-{uuid.uuid4()}"
+        k1, k2 = f"{prefix}/100%.txt", f"{prefix}/100%25.txt"
+
+        client.put_object(Bucket="private-uploads", Key=k1, Body=b"A")
+        client.put_object(Bucket="private-uploads", Key=k2, Body=b"B")
+
+        assert client.get_object(Bucket="private-uploads", Key=k1)["Body"].read() == b"A"
+        assert client.get_object(Bucket="private-uploads", Key=k2)["Body"].read() == b"B"
+
+        for k in (k1, k2):
+            client.delete_object(Bucket="private-uploads", Key=k)
+
+    def test_multipart_write_presigned_read_agree(self):
+        # Multipart (raw-signed) writes byte-faithfully; GET (presigned) must
+        # address the same backend key.
+        client = static_client()
+        key = f"faithful-{uuid.uuid4()}/mp*.bin"
+        body = b"y" * (6 * MIB)
+        config = TransferConfig(
+            multipart_threshold=5 * MIB,
+            multipart_chunksize=5 * MIB,
+            max_concurrency=1,
+            use_threads=False,
+        )
+
+        client.upload_fileobj(BytesIO(body), "private-uploads", key, Config=config)
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == body
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_degenerate_keys_rejected_on_every_path(self):
+        # `Path::from` silently collapsed `a//b` to `a/b` and `dir/` to `dir`
+        # (different keys); the shared validator makes these loud 400s on
+        # every keyed operation — including the raw-signed multipart path,
+        # which would otherwise accept keys the presigned path can't address.
+        # Real S3 accepts such keys; the proxy is deliberately stricter.
+        # (`..` segments are collapsed by WHATWG URL parsing at the edge
+        # before the proxy sees them, so only the unit tests cover those.)
+        client = static_client()
+        for key in ("faithful/a//b.txt", "faithful/dir/"):
+            with pytest.raises(ClientError) as exc_info:
+                client.put_object(Bucket="private-uploads", Key=key, Body=b"x")
+            assert exc_info.value.response["Error"]["Code"] == "InvalidRequest"
+
+        with pytest.raises(ClientError) as exc_info:
+            client.create_multipart_upload(
+                Bucket="private-uploads", Key="faithful/a//b.txt"
+            )
+        assert exc_info.value.response["Error"]["Code"] == "InvalidRequest"
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +877,103 @@ class TestOidcCredentialAccess:
         with pytest.raises(ClientError) as exc_info:
             client.list_objects_v2(Bucket="public-data", MaxKeys=1)
         assert exc_info.value.response["Error"]["Code"] == "AccessDenied"
+
+    def test_sdk_form_post_assume_role_grants_write_access(self, oidc_token):
+        """Assuming a role via a form-encoded POST body (the shape every AWS SDK
+        STS client — and `aws-actions/configure-aws-credentials` — sends) yields
+        credentials with write access.
+
+        This is the drop-in SDK path added by PR #112. `assume_role_form_post`
+        reproduces the request; a PUT/GET round-trip proves the resulting
+        credentials can write. (The real action is exercised end-to-end in the
+        `integration` CI job.)
+        """
+        creds = assume_role_form_post("github-actions", oidc_token)
+        assert creds["AccessKeyId"] and creds["SessionToken"]
+
+        client = s3_client(creds)
+        key = f"action-write-{uuid.uuid4()}.txt"
+        body = b"written via SDK form-post assume-role"
+
+        client.put_object(Bucket="private-uploads", Key=key, Body=body)
+        resp = client.get_object(Bucket="private-uploads", Key=key)
+        assert resp["Body"].read() == body
+
+        client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_get_caller_identity(self, actions_credentials):
+        """A signed GetCallerIdentity call returns an STS-shaped identity.
+
+        `aws-actions/configure-aws-credentials` issues exactly this call
+        (unconditionally) to validate the credentials it assumes, so the proxy
+        must serve it. botocore signs the request with SigV4 over the temporary
+        credentials; the proxy verifies the signature against the sealed session
+        token and reports the synthetic account.
+        """
+        identity = sts_client(actions_credentials).get_caller_identity()
+        assert identity["Account"] == "000000000000"
+        assert identity["Arn"].startswith(
+            "arn:aws:sts::000000000000:assumed-role/"
+        )
+        assert identity["UserId"]
+
+    def test_get_caller_identity_rejects_static_credentials(self):
+        """GetCallerIdentity requires a sealed session token; a request signed
+        with static (non-assumed) credentials is denied, not served."""
+        sts = boto3.client(
+            "sts",
+            endpoint_url=f"{PROXY_URL}/.sts",
+            aws_access_key_id="AKTEST000000000001",
+            aws_secret_access_key="testSecretKey00000000000000000001",
+            region_name="us-east-1",
+        )
+        with pytest.raises(ClientError) as exc_info:
+            sts.get_caller_identity()
+        assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+
+# ---------------------------------------------------------------------------
+# Stored Content-Encoding
+# ---------------------------------------------------------------------------
+
+class TestStoredContentEncoding:
+    """An object stored with `Content-Encoding` (e.g. uploaded pre-compressed)
+    is served as stored, the encoded bytes plus the header, to a client that
+    accepts the encoding, so HTTP clients decode it transparently.
+
+    `wrangler dev` passes encoded bodies through even without the read-side
+    `Accept-Encoding` (`ForwardRequest::accept_encoding`); only Cloudflare's
+    network decodes them. This guards the proxy's own handling, not that.
+    """
+
+    BODY = b'{"id": 1, "name": "example"}\n' * 500
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def encoded_key(cls):
+        key = f"test-encoded-{uuid.uuid4()}.jsonl"
+        backend = TestByteFaithfulKeys._backend_client()
+        backend.put_object(
+            Bucket="public-data",
+            Key=key,
+            Body=gzip.compress(cls.BODY, mtime=0),
+            ContentEncoding="gzip",
+            ContentType="application/x-ndjson",
+        )
+        yield key
+        backend.delete_object(Bucket="public-data", Key=key)
+
+    def test_full_get_keeps_encoding(self, encoded_key):
+        with requests.get(
+            f"{PROXY_URL}/public-data/{encoded_key}",
+            headers={"Accept-Encoding": "gzip"},
+            stream=True,
+        ) as resp:
+            assert resp.status_code == 200
+            assert resp.headers.get("Content-Encoding") == "gzip"
+            wire = resp.raw.read(decode_content=False)
+        assert wire == gzip.compress(self.BODY, mtime=0)
+        assert gzip.decompress(wire) == self.BODY
 
 
 # ---------------------------------------------------------------------------

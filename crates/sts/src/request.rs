@@ -1,6 +1,9 @@
 //! STS request parsing.
 //!
-//! Extracts `AssumeRoleWithWebIdentity` parameters from query strings.
+//! Extracts `AssumeRoleWithWebIdentity` parameters from a form-urlencoded
+//! parameter string — a query string, or the body of an
+//! `application/x-www-form-urlencoded` `POST` (the shape AWS SDKs send);
+//! `try_handle_sts` checks both.
 
 use multistore::error::ProxyError;
 
@@ -15,9 +18,11 @@ pub struct StsRequest {
     pub duration_seconds: Option<u64>,
 }
 
-/// Try to parse an STS request from the query string.
+/// Try to parse an STS request from a form-urlencoded parameter string — a
+/// query string, or a form-encoded `POST` body (the two places AWS STS accepts
+/// parameters).
 ///
-/// Returns `None` if the query does not contain `Action=AssumeRoleWithWebIdentity`
+/// Returns `None` if the string does not contain `Action=AssumeRoleWithWebIdentity`
 /// (i.e., this is not an STS request). Returns `Some(Ok(..))` on success or
 /// `Some(Err(..))` if it is an STS request but required parameters are missing.
 pub fn try_parse_sts_request(query: Option<&str>) -> Option<Result<StsRequest, ProxyError>> {
@@ -33,6 +38,18 @@ pub fn try_parse_sts_request(query: Option<&str>) -> Option<Result<StsRequest, P
     }
 
     Some(parse_sts_params(&params))
+}
+
+/// Whether a form-urlencoded parameter string (query or `POST` body) requests
+/// `Action=GetCallerIdentity`.
+///
+/// `GetCallerIdentity` carries no other parameters worth extracting — it is
+/// authenticated entirely by the request's SigV4 signature — so a boolean is
+/// all the caller needs.
+pub fn is_get_caller_identity(params: Option<&str>) -> bool {
+    let Some(q) = params else { return false };
+    url::form_urlencoded::parse(q.as_bytes())
+        .any(|(k, v)| k == "Action" && v == "GetCallerIdentity")
 }
 
 fn parse_sts_params(params: &[(String, String)]) -> Result<StsRequest, ProxyError> {
@@ -100,5 +117,21 @@ mod tests {
         let query = "Action=AssumeRoleWithWebIdentity&RoleArn=role";
         let result = try_parse_sts_request(Some(query)).unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_is_get_caller_identity() {
+        assert!(is_get_caller_identity(Some(
+            "Action=GetCallerIdentity&Version=2011-06-15"
+        )));
+        // Order-independent and tolerant of extra params.
+        assert!(is_get_caller_identity(Some(
+            "Version=2011-06-15&Action=GetCallerIdentity"
+        )));
+        assert!(!is_get_caller_identity(Some(
+            "Action=AssumeRoleWithWebIdentity&RoleArn=r&WebIdentityToken=t"
+        )));
+        assert!(!is_get_caller_identity(Some("prefix=foo/")));
+        assert!(!is_get_caller_identity(None));
     }
 }

@@ -144,6 +144,11 @@ pub fn verify_sigv4_signature(
             region = %auth.region,
             "SigV4 signature mismatch"
         );
+        // A literal space in the canonical URI means a decoded path reached
+        // signing (clients sign `%20`) — the usual cause of this mismatch.
+        if uri_path.contains(' ') {
+            tracing::warn!("signing path has a literal space; pass the percent-encoded path, not the decoded one");
+        }
         tracing::debug!(
             canonical_request = %canonical_request,
             string_to_sign = %string_to_sign,
@@ -191,7 +196,9 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, ProxyError
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Compare two byte slices in constant time (for a given length), so the
+/// comparison doesn't leak how many leading bytes matched.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
