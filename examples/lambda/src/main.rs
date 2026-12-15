@@ -153,9 +153,7 @@ async fn request_handler(req: Request) -> Result<Response<Body>, Error> {
                 for (k, v) in resp.headers.iter() {
                     builder = builder.header(k, v);
                 }
-                builder
-                    .body(resp.body)
-                    .expect("backend status and headers are already valid HTTP")
+                builder.body(resp.body).unwrap()
             }
         },
     )
@@ -173,7 +171,5 @@ fn build_lambda_response(result: ProxyResult) -> Response<Body> {
         builder = builder.header(key, value);
     }
 
-    builder
-        .body(body)
-        .expect("gateway status and headers are already valid HTTP")
+    builder.body(body).unwrap()
 }
