@@ -31,6 +31,7 @@ The runtime-agnostic core. Contains:
 - `CredentialRegistry` trait — Credential and role storage
 - `ProxyBackend` trait — Runtime abstraction for store/signer/raw HTTP; its `forward()` method provides backend HTTP transport, and the core orchestrates the call so middleware can observe response metadata
 - S3 request parsing, XML response building, list prefix rewriting
+- `chunk_cache` — runtime-agnostic planning (range parsing, chunk alignment, object manifests) for the [object chunk cache](/architecture/caching#object-chunk-cache)
 - SigV4 signature verification
 - Sealed session token encryption/decryption
 - Type definitions (`BucketConfig`, `RoleConfig`, `AccessScope`, `TemporaryCredentials`, `BackendCredentials`, etc.) — including `BackendCredentials`, the backend credential value type the outbound exchange produces and injects into a `BucketConfig`
@@ -96,6 +97,7 @@ The native server runtime (in `examples/server/`):
 
 The reusable Cloudflare Workers WASM runtime library (in `crates/cf-workers/`):
 - `WorkerBackend` implementing `ProxyBackend` with `web_sys::fetch`
+- `ChunkCache`, the Cache API–backed [object chunk cache](/architecture/caching#object-chunk-cache) for ranged reads
 - `RequestParts` — extracts owned HTTP metadata from `web_sys::Request` and provides `as_request_info()` for gateway dispatch (exposes both the decoded `path` for routing and the raw encoded `signing_path` for SigV4, wiring the latter into the signing path automatically)
 - `GatewayResponseExt` — extension trait for converting `GatewayResponse` to `web_sys::Response` via `.into_web_sys()`
 - `JsBody` — zero-copy body wrapper around `web_sys::ReadableStream`
