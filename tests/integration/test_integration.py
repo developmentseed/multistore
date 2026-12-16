@@ -11,6 +11,7 @@ Environment variables:
 
 import gzip
 import os
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from io import BytesIO
@@ -1011,3 +1012,146 @@ class TestAnonymousAccess:
             params={"list-type": "2", "max-keys": "1"},
         )
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Edge chunk cache
+# ---------------------------------------------------------------------------
+
+class TestEdgeChunkCache:
+    """Ranged reads of a `cacheable` bucket (`cached-data`, backed by the
+    public-data store) are served from 1 MiB chunks in the Cache API. Every
+    answer must be byte-identical to the backend's, whatever the cache held.
+    """
+
+    SIZE = 3 * MIB + 12345
+
+    @staticmethod
+    def _backend():
+        return boto3.client(
+            "s3",
+            endpoint_url="http://localhost:9000",
+            aws_access_key_id="minioadmin",
+            aws_secret_access_key="minioadmin",
+            region_name="us-east-1",
+        )
+
+    def _object(self, seed: int = 0) -> tuple[str, bytes]:
+        key = f"chunk-cache/{uuid.uuid4()}.bin"
+        body = bytes(((i * 7 + seed) % 256 for i in range(self.SIZE)))
+        self._backend().put_object(Bucket="public-data", Key=key, Body=body)
+        return key, body
+
+    @staticmethod
+    def _get(key: str, range_header: str | None = None, bucket: str = "cached-data", **headers):
+        if range_header:
+            headers["Range"] = range_header
+        resp = requests.get(f"{PROXY_URL}/{bucket}/{key}", headers=headers)
+        # Cache writes run in waitUntil after the response; let them land.
+        time.sleep(0.3)
+        return resp
+
+    def _assert_range(self, resp, body: bytes, start: int, end: int):
+        assert resp.status_code == 206, resp.text[:200]
+        assert resp.headers["Content-Range"] == f"bytes {start}-{end}/{len(body)}"
+        assert int(resp.headers["Content-Length"]) == end - start + 1
+        assert resp.content == body[start : end + 1]
+
+    def test_cache_status_progression(self):
+        key, body = self._object()
+        resp = self._get(key, "bytes=0-99")
+        self._assert_range(resp, body, 0, 99)
+        assert resp.headers["x-multistore-cache"] == "MISS"
+
+        resp = self._get(key, "bytes=50-149")
+        self._assert_range(resp, body, 50, 149)
+        assert resp.headers["x-multistore-cache"] == "HIT"
+
+        # Chunk 0 is cached, chunk 1 is not.
+        resp = self._get(key, f"bytes={MIB - 10}-{MIB + 9}")
+        self._assert_range(resp, body, MIB - 10, MIB + 9)
+        assert resp.headers["x-multistore-cache"] == "PARTIAL"
+
+        resp = self._get(key, f"bytes={MIB - 10}-{MIB + 9}")
+        assert resp.headers["x-multistore-cache"] == "HIT"
+        assert resp.headers["ETag"]
+        assert resp.headers["Content-Type"]
+
+    def test_suffix_read_learns_the_object_then_caches(self):
+        """A Parquet reader's first read is `bytes=-8`: no size is known yet,
+        so it goes to the backend once and records the object's manifest."""
+        key, body = self._object(seed=3)
+        n = len(body)
+        resp = self._get(key, "bytes=-8")
+        self._assert_range(resp, body, n - 8, n - 1)
+        assert resp.headers["x-multistore-cache"] == "BYPASS"
+
+        resp = self._get(key, "bytes=-8")
+        self._assert_range(resp, body, n - 8, n - 1)
+        assert resp.headers["x-multistore-cache"] == "MISS"
+
+        resp = self._get(key, "bytes=-5000")
+        self._assert_range(resp, body, n - 5000, n - 1)
+        assert resp.headers["x-multistore-cache"] == "HIT"
+
+        resp = self._get(key, f"bytes={3 * MIB}-")
+        self._assert_range(resp, body, 3 * MIB, n - 1)
+        assert resp.headers["x-multistore-cache"] == "HIT"
+
+    def test_ranges_are_byte_exact(self):
+        key, body = self._object(seed=5)
+        n = len(body)
+        cases = [
+            (0, 0),
+            (MIB - 1, MIB),
+            (123, 2 * MIB + 77),
+            (n - 100, n - 1),
+            (2 * MIB, 3 * MIB - 1),
+        ]
+        for _ in range(2):  # cold, then warm
+            for start, end in cases:
+                self._assert_range(self._get(key, f"bytes={start}-{end}"), body, start, end)
+        # A bounded range past the end is clipped, as the backend does.
+        self._assert_range(self._get(key, f"bytes={n - 10}-{n + 5000}"), body, n - 10, n - 1)
+
+    def test_unsatisfiable_range_is_the_backends_416(self):
+        key, body = self._object()
+        self._get(key, "bytes=0-9")
+        resp = self._get(key, f"bytes={len(body) + 10}-{len(body) + 20}")
+        assert resp.status_code == 416
+
+    def test_overwrite_never_mixes_versions(self):
+        key, v1 = self._object(seed=1)
+        self._assert_range(self._get(key, "bytes=0-99"), v1, 0, 99)
+
+        v2 = bytes(((i * 7 + 2) % 256 for i in range(self.SIZE)))
+        self._backend().put_object(Bucket="public-data", Key=key, Body=v2)
+
+        # Chunk 1 isn't cached: fetched with If-Match on v1's ETag, which fails,
+        # so the read goes to the backend and sees v2.
+        resp = self._get(key, f"bytes={MIB}-{MIB + 99}")
+        self._assert_range(resp, v2, MIB, MIB + 99)
+        assert resp.headers["x-multistore-cache"] == "BYPASS"
+
+        # That response replaced the manifest: chunk 0 is now read at v2.
+        resp = self._get(key, "bytes=0-99")
+        self._assert_range(resp, v2, 0, 99)
+        assert resp.headers["x-multistore-cache"] == "MISS"
+
+    def test_reads_left_to_the_backend(self):
+        key, body = self._object()
+        # Full-object reads are never chunk-cached.
+        resp = self._get(key)
+        assert resp.status_code == 200
+        assert resp.content == body
+        assert resp.headers["x-multistore-cache"] == "BYPASS"
+        # Nor are conditional or multi-range reads.
+        resp = self._get(key, "bytes=0-9", **{"If-None-Match": '"nope"'})
+        assert resp.headers["x-multistore-cache"] == "BYPASS"
+        assert resp.content == body[:10]
+        resp = self._get(key, "bytes=0-9,20-29")
+        assert resp.headers["x-multistore-cache"] == "BYPASS"
+        # A bucket that isn't cacheable has no cache at all.
+        resp = self._get(key, "bytes=0-9", bucket="public-data")
+        assert resp.content == body[:10]
+        assert "x-multistore-cache" not in resp.headers
