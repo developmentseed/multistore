@@ -34,6 +34,22 @@ endpoint = "http://localhost:9000"
 region = "us-east-1"
 secret_access_key = "minioadmin"
 
+# The public-data store again, with ranged reads served from the edge chunk
+# cache (TestEdgeChunkCache).
+[[vars.PROXY_CONFIG.buckets]]
+allowed_roles = []
+anonymous_access = true
+backend_type = "s3"
+cacheable = true
+name = "cached-data"
+
+[vars.PROXY_CONFIG.buckets.backend_options]
+access_key_id = "minioadmin"
+bucket_name = "public-data"
+endpoint = "http://localhost:9000"
+region = "us-east-1"
+secret_access_key = "minioadmin"
+
 [[vars.PROXY_CONFIG.buckets]]
 allowed_roles = ["github-actions"]
 anonymous_access = false

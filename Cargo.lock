@@ -1357,6 +1357,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "ring",
+ "serde_json",
  "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",

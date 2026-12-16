@@ -5,6 +5,7 @@
 //! `web_sys::Response` streams.
 
 use crate::body::JsBody;
+use crate::chunk_cache::{ChunkCache, Outcome};
 use crate::fetch_connector::FetchConnector;
 use crate::headers::WsHeaders;
 use crate::response::headermap_from_js;
@@ -12,6 +13,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use multistore::backend::ForwardResponse;
 use multistore::backend::{build_signer, create_builder, ProxyBackend, RawResponse, StoreBuilder};
+use multistore::chunk_cache::{CacheStatus, CACHE_STATUS_HEADER};
 use multistore::error::ProxyError;
 use multistore::route_handler::ForwardRequest;
 use multistore::types::BucketConfig;
@@ -25,9 +27,23 @@ use worker::Fetch;
 /// Backend for the Cloudflare Workers runtime.
 ///
 /// Uses `FetchConnector` for `object_store` HTTP requests and `web_sys::fetch`
-/// for raw multipart operations.
-#[derive(Clone)]
-pub struct WorkerBackend;
+/// for raw multipart operations. Ranged reads of cacheable buckets can be
+/// served from the edge with [`with_chunk_cache`](Self::with_chunk_cache).
+#[derive(Clone, Default)]
+pub struct WorkerBackend {
+    chunk_cache: Option<ChunkCache>,
+}
+
+impl WorkerBackend {
+    /// Serve ranged `GET`s that carry a [`ForwardRequest::cache_key`] through
+    /// `cache`. Reads without one (buckets not marked
+    /// [`cacheable`](multistore::types::BucketConfig::cacheable)) are forwarded
+    /// as before.
+    pub fn with_chunk_cache(mut self, cache: ChunkCache) -> Self {
+        self.chunk_cache = Some(cache);
+        self
+    }
+}
 
 /// The byte length to wrap a streamed PUT body in, or `None` to forward the raw
 /// stream. Returns `None` for aws-chunked bodies (S3 sizes those from
@@ -69,6 +85,17 @@ impl ProxyBackend for WorkerBackend {
         request: ForwardRequest,
         body: JsBody,
     ) -> Result<ForwardResponse<Self::ResponseBody>, ProxyError> {
+        // Ranged reads of cacheable buckets go through the chunk cache first;
+        // anything it doesn't serve is forwarded below.
+        let cached = match (&self.chunk_cache, &request.cache_key) {
+            (Some(cache), Some(key)) if request.method == http::Method::GET => {
+                match cache.serve(&request, key).await {
+                    Outcome::Served(resp) => return Ok(resp),
+                    outcome => Some((cache, key.clone(), matches!(outcome, Outcome::Learn))),
+                }
+            }
+            _ => None,
+        };
         let js_body = body;
 
         // Build web_sys::RequestInit.
@@ -137,7 +164,16 @@ impl ProxyBackend for WorkerBackend {
         let backend_ws: web_sys::Response = worker_resp.into();
         let status = backend_ws.status();
 
-        let headers = headermap_from_js(&backend_ws.headers());
+        let mut headers = headermap_from_js(&backend_ws.headers());
+        if let Some((cache, key, learn)) = cached {
+            if learn {
+                cache.learn(&key, status, &headers);
+            }
+            headers.insert(
+                CACHE_STATUS_HEADER,
+                http::HeaderValue::from_static(CacheStatus::Bypass.as_str()),
+            );
+        }
         let content_length = headers
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
