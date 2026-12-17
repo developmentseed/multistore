@@ -58,3 +58,16 @@ STS errors follow the AWS STS error format:
 
 > [!NOTE]
 > For 5xx errors, the proxy returns generic messages to avoid leaking internal infrastructure details. The full error is logged server-side but not exposed to clients. For 4xx errors, descriptive messages are returned to help clients debug authentication and authorization issues.
+
+## Reading the Error in a Runtime
+
+When the gateway answers a `ProxyError` with one of the responses above, the `ProxyResult` in `GatewayResponse::Response` keeps that error in its `error` field. The response body carries only the safe message, so `error` is how a runtime tells, for example, a backend failure from a registry failure, to log it or count it. It is `None` on every response that was not built from an error, and it must never be sent to the client.
+
+```rust
+let response = gateway.handle_request(&req, body, collect).await;
+if let GatewayResponse::Response(result) = &response {
+    if let Some(err) = &result.error {
+        tracing::warn!(status = result.status, error = %err, "gateway error response");
+    }
+}
+```

@@ -115,6 +115,14 @@ pub struct ProxyResult {
     pub headers: HeaderMap,
     /// Response body (XML, JSON, or empty).
     pub body: ProxyResponseBody,
+    /// The error this response was built from, when the gateway answered a
+    /// [`ProxyError`](crate::error::ProxyError) with an S3 error response.
+    ///
+    /// The body carries only [`safe_message`](crate::error::ProxyError::safe_message),
+    /// so this is the one place a runtime can still see which error it was:
+    /// to log it, count it, or tell an upstream failure from a proxy bug.
+    /// Never send it to the client. `None` for every other response.
+    pub error: Option<crate::error::ProxyError>,
 }
 
 impl ProxyResult {
@@ -126,6 +134,7 @@ impl ProxyResult {
             status,
             headers,
             body: ProxyResponseBody::from_bytes(Bytes::from(body.into())),
+            error: None,
         }
     }
 
@@ -137,6 +146,7 @@ impl ProxyResult {
             status,
             headers,
             body: ProxyResponseBody::from_bytes(Bytes::from(body.into())),
+            error: None,
         }
     }
 }

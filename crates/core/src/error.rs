@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Central error type for the proxy, mapping each variant to an S3-compatible HTTP response.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ProxyError {
     /// The requested virtual bucket does not exist in the registry.
     #[error("bucket not found: {0}")]
