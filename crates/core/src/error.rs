@@ -75,11 +75,13 @@ pub enum ProxyError {
     BackendAuthError(String),
 
     /// The proxy could not reach the backend cloud's identity broker, or could
-    /// not read its reply: a transport failure or timeout, not a rejection.
-    /// Retryable, so it maps to `503` like [`BackendError`](Self::BackendError),
-    /// but kept distinct from it so a runtime can tell a credential exchange
-    /// that failed from a store that failed. Carries the transport error's
-    /// text, which is logged and never sent to the client.
+    /// not read its reply: a transport failure or timeout. It maps to `503` like
+    /// [`BackendError`](Self::BackendError), but stays distinct from it so a
+    /// runtime can tell a credential exchange that failed from a store that
+    /// failed. A broker that answers with a rejection is a
+    /// [`BackendAuthError`](Self::BackendAuthError) instead, so this one is
+    /// retryable. Carries the error's text, which is logged and never sent to
+    /// the client.
     #[error("credential broker unavailable: {0}")]
     CredentialBrokerUnavailable(String),
 

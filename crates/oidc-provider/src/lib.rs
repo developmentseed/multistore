@@ -138,8 +138,9 @@ pub enum OidcProviderError {
     #[error("credential exchange failed: {0}")]
     ExchangeError(String),
 
-    /// The backend cloud's STS returned an error document (e.g. AWS
-    /// `InvalidIdentityToken`). The `code`/`message` come from the provider and
+    /// The backend cloud's token service rejected the exchange with an error
+    /// document (e.g. AWS STS `InvalidIdentityToken`, Azure AD `invalid_client`,
+    /// GCP STS `invalid_grant`, GCP IAM `PERMISSION_DENIED`). The `code`/`message` come from the provider and
     /// usually point at a trust-policy or issuer misconfiguration; they are not
     /// sanitized, so do not echo them verbatim to untrusted callers.
     #[error("STS returned an error: {code}: {message}")]

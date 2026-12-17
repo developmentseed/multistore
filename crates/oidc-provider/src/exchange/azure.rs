@@ -67,14 +67,16 @@ fn parse_azure_token_response(json: &str) -> Result<BackendCredentials, OidcProv
         OidcProviderError::ExchangeError(format!("invalid Azure token response: {e}"))
     })?;
 
+    // An OAuth error document is Azure AD rejecting the exchange, like an AWS
+    // STS error: not an unreadable reply.
     if let Some(err) = parsed.get("error") {
-        let desc = parsed
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        return Err(OidcProviderError::ExchangeError(format!(
-            "Azure AD error: {err} — {desc}"
-        )));
+        return Err(OidcProviderError::StsError {
+            code: err.as_str().unwrap_or("unknown_error").to_string(),
+            message: parsed["error_description"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+        });
     }
 
     let access_token = parsed["access_token"]
@@ -123,7 +125,13 @@ mod tests {
         }"#;
 
         let err = parse_azure_token_response(json).unwrap_err();
-        assert!(err.to_string().contains("Azure AD error"));
+        // A rejection, like AWS STS's: a 502, not a retryable broker outage.
+        assert!(
+            matches!(&err, OidcProviderError::StsError { code, .. } if code == "invalid_client"),
+            "{err}"
+        );
+        let proxy_err: multistore::error::ProxyError = err.into();
+        assert_eq!(proxy_err.status_code(), 502);
     }
 
     #[test]
