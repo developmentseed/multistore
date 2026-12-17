@@ -27,6 +27,7 @@ The proxy returns S3-compatible error responses in XML format:
 | NotImplemented | 501 | `NotImplemented` | Recognized but unsupported operation (e.g. cross-store `CopyObject`, `UploadPartCopy`) |
 | EntityTooLarge | 400 | `EntityTooLarge` | Upload `Content-Length` exceeds the configured maximum body size |
 | BackendError | 503 | `ServiceUnavailable` | Backend object store is unreachable or returned an error |
+| CredentialBrokerUnavailable | 503 | `ServiceUnavailable` | The backend's identity broker (e.g. AWS STS) could not be reached, timed out, or sent a reply that could not be read |
 | PreconditionFailed | 412 | `PreconditionFailed` | Conditional request failed (If-Match, etc.) |
 | NotModified | 304 | `NotModified` | Conditional request — content not changed |
 | ConfigError | 500 | `InternalError` | Invalid proxy configuration |

@@ -205,11 +205,11 @@ impl From<OidcProviderError> for multistore::error::ProxyError {
             // → 503 (retryable), distinct from a permanent auth rejection.
             OidcProviderError::HttpError(detail) => {
                 tracing::error!(error = %detail, "backend STS transport error");
-                ProxyError::BackendError(detail)
+                ProxyError::CredentialBrokerUnavailable(detail)
             }
             OidcProviderError::ExchangeError(detail) => {
                 tracing::error!(error = %detail, "backend credential exchange failed");
-                ProxyError::BackendError(detail)
+                ProxyError::CredentialBrokerUnavailable(detail)
             }
         }
     }
@@ -411,6 +411,10 @@ mod tests {
             OidcProviderError::ExchangeError("boom".into()).into();
         assert_eq!(proxy_err.status_code(), 503);
         assert!(proxy_err.to_string().contains("boom"));
+        assert!(matches!(
+            proxy_err,
+            multistore::error::ProxyError::CredentialBrokerUnavailable(_)
+        ));
     }
 
     #[test]
@@ -418,6 +422,12 @@ mod tests {
         let proxy_err: multistore::error::ProxyError =
             OidcProviderError::HttpError("connreset".into()).into();
         assert_eq!(proxy_err.status_code(), 503);
+        // Distinct from a store's BackendError, so a runtime can tell the two
+        // apart without knowing which middleware raised it.
+        assert!(matches!(
+            proxy_err,
+            multistore::error::ProxyError::CredentialBrokerUnavailable(_)
+        ));
     }
 
     #[test]
