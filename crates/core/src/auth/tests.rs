@@ -56,6 +56,34 @@ impl crate::registry::CredentialRegistry for MockConfig {
 
 // ── Test signing helper ───────────────────────────────────────────
 
+/// SigV4 signature (hex) over `canonical_request` for the `s3` service.
+fn derive_signature(
+    canonical_request: &str,
+    secret_access_key: &str,
+    date_stamp: &str,
+    amz_date: &str,
+    region: &str,
+) -> String {
+    let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, region);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date, credential_scope, canonical_request_hash
+    );
+
+    let k_date = sigv4::hmac_sha256(
+        format!("AWS4{}", secret_access_key).as_bytes(),
+        date_stamp.as_bytes(),
+    )
+    .unwrap();
+    let k_region = sigv4::hmac_sha256(&k_date, region.as_bytes()).unwrap();
+    let k_service = sigv4::hmac_sha256(&k_region, b"s3").unwrap();
+    let signing_key = sigv4::hmac_sha256(&k_service, b"aws4_request").unwrap();
+    let signature =
+        hex::encode(sigv4::hmac_sha256(&signing_key, string_to_sign.as_bytes()).unwrap());
+    signature
+}
+
 /// Build a valid SigV4 Authorization header value for testing.
 #[allow(clippy::too_many_arguments)] // test helper mirrors the SigV4 parameter list
 fn sign_request(
@@ -93,23 +121,13 @@ fn sign_request(
         method, uri_path, canonical_query, canonical_headers, signed_headers_str, payload_hash
     );
 
-    let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-    let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, region);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date, credential_scope, canonical_request_hash
+    let signature = derive_signature(
+        &canonical_request,
+        secret_access_key,
+        date_stamp,
+        amz_date,
+        region,
     );
-
-    let k_date = sigv4::hmac_sha256(
-        format!("AWS4{}", secret_access_key).as_bytes(),
-        date_stamp.as_bytes(),
-    )
-    .unwrap();
-    let k_region = sigv4::hmac_sha256(&k_date, region.as_bytes()).unwrap();
-    let k_service = sigv4::hmac_sha256(&k_region, b"s3").unwrap();
-    let signing_key = sigv4::hmac_sha256(&k_service, b"aws4_request").unwrap();
-    let signature =
-        hex::encode(sigv4::hmac_sha256(&signing_key, string_to_sign.as_bytes()).unwrap());
 
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{}/{}/s3/aws4_request, SignedHeaders={}, Signature={}",
@@ -849,34 +867,20 @@ fn sign_presigned(
     }
 
     // Canonical query = the params (minus signature) sorted lexicographically.
-    let canonical_query = {
-        let mut p = params.clone();
-        p.sort_unstable();
-        p.join("&")
-    };
+    let canonical_query = sigv4::canonicalize_query_string(&params.join("&"));
 
     let canonical_headers = format!("host:{}\n", host);
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         method, uri_path, canonical_query, canonical_headers, "host", "UNSIGNED-PAYLOAD"
     );
-    let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-    let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, region);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date, credential_scope, canonical_request_hash
+    let signature = derive_signature(
+        &canonical_request,
+        secret_access_key,
+        date_stamp,
+        amz_date,
+        region,
     );
-
-    let k_date = sigv4::hmac_sha256(
-        format!("AWS4{}", secret_access_key).as_bytes(),
-        date_stamp.as_bytes(),
-    )
-    .unwrap();
-    let k_region = sigv4::hmac_sha256(&k_date, region.as_bytes()).unwrap();
-    let k_service = sigv4::hmac_sha256(&k_region, b"s3").unwrap();
-    let signing_key = sigv4::hmac_sha256(&k_service, b"aws4_request").unwrap();
-    let signature =
-        hex::encode(sigv4::hmac_sha256(&signing_key, string_to_sign.as_bytes()).unwrap());
 
     // Append the signature to the (unsorted) params — as it arrives off the wire.
     params.push(format!("X-Amz-Signature={}", signature));
