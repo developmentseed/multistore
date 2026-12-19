@@ -233,12 +233,15 @@ fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), Proxy
 /// Reject `x-amz-*` request headers the URL didn't sign (S3's
 /// `HeadersNotSigned`). Unsigned, they could change what a presigned request
 /// does, e.g. `x-amz-copy-source` turns a presigned PUT into a CopyObject.
+///
+/// `x-amz-cf-id` is exempt, as in S3: CloudFront (and edge-optimized API
+/// Gateway) adds it to every origin request.
 fn check_amz_headers_signed(headers: &HeaderMap, auth: &SigV4Auth) -> Result<(), ProxyError> {
-    if let Some(name) = headers
-        .keys()
-        .map(|k| k.as_str())
-        .find(|name| name.starts_with("x-amz-") && !auth.signed_headers.iter().any(|h| h == name))
-    {
+    if let Some(name) = headers.keys().map(|k| k.as_str()).find(|name| {
+        name.starts_with("x-amz-")
+            && *name != "x-amz-cf-id"
+            && !auth.signed_headers.iter().any(|h| h == name)
+    }) {
         tracing::warn!(
             header = name,
             "presigned request carries an unsigned x-amz-* header"
@@ -250,8 +253,9 @@ fn check_amz_headers_signed(headers: &HeaderMap, auth: &SigV4Auth) -> Result<(),
 
 /// The query string with the `X-Amz-Signature` and `X-Amz-Security-Token`
 /// values replaced by `REDACTED`, for logging. A logged presigned URL is
-/// otherwise a working bearer credential until it expires.
-pub(crate) fn redact_query(query: &str) -> String {
+/// otherwise a working bearer credential until it expires. Use it wherever a
+/// request's query string is logged.
+pub fn redact_query(query: &str) -> String {
     query
         .split('&')
         .map(|p| match p.split_once('=') {
@@ -336,7 +340,12 @@ fn verify_signed(
             tracing::warn!("signing path has a literal space; pass the percent-encoded path, not the decoded one");
         }
         tracing::debug!(
-            canonical_request = %canonical_request,
+            // The canonical query still holds X-Amz-Security-Token.
+            canonical_request = %canonical_request
+                .lines()
+                .map(redact_query)
+                .collect::<Vec<_>>()
+                .join("\n"),
             string_to_sign = %string_to_sign,
             "SigV4 signature mismatch details — compare canonical_request with client-side (aws --debug)"
         );

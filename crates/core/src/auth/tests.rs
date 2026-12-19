@@ -1218,3 +1218,42 @@ fn presigned_without_signed_host_is_rejected() {
     let err = sigv4::parse_sigv4_presigned(query).unwrap_err();
     assert!(matches!(err, ProxyError::InvalidRequest(_)), "{err:?}");
 }
+
+#[test]
+fn presigned_through_cloudfront_is_accepted() {
+    run(async {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let (date_stamp, amz_date) = now_stamps();
+        let config = MockConfig::with_credential(secret);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "s3.example.com".parse().unwrap());
+        let query = sign_presigned(
+            &http::Method::GET,
+            "/test-bucket/key.txt",
+            "s3.example.com",
+            "AKIAIOSFODNN7EXAMPLE",
+            secret,
+            &date_stamp,
+            &amz_date,
+            "us-east-1",
+            3600,
+            None,
+        );
+        // Added by CloudFront (and edge-optimized API Gateway) to origin requests.
+        headers.insert("x-amz-cf-id", "abc123==".parse().unwrap());
+        let identity = resolve_identity(
+            &http::Method::GET,
+            "/test-bucket/key.txt",
+            &query,
+            &headers,
+            &config,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            identity,
+            crate::types::ResolvedIdentity::Authenticated(_)
+        ));
+    });
+}

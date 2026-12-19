@@ -12,8 +12,8 @@ pub mod sigv4;
 pub use authorize::{authorize, key_authorized};
 pub use identity::resolve_identity;
 pub use sigv4::{
-    constant_time_eq, parse_sigv4_auth, parse_sigv4_presigned, verify_sigv4_presigned,
-    verify_sigv4_signature, PresignedSig, SigV4Auth,
+    constant_time_eq, parse_sigv4_auth, parse_sigv4_presigned, redact_query,
+    verify_sigv4_presigned, verify_sigv4_signature, PresignedSig, SigV4Auth,
 };
 
 use crate::error::ProxyError;
