@@ -1,15 +1,19 @@
 //! Shared types used across the proxy.
 
+use crate::error::ProxyError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::str::FromStr;
 
 /// Owner identity for S3 ListBuckets responses.
 #[derive(Debug, Clone, Serialize)]
 pub struct BucketOwner {
+    /// Canonical owner identifier.
     #[serde(rename = "ID")]
     pub id: String,
+    /// Human-readable owner name.
     #[serde(rename = "DisplayName")]
     pub display_name: String,
 }
@@ -20,8 +24,10 @@ pub struct BucketConfig {
     /// The virtual bucket name exposed to clients.
     pub name: String,
 
-    /// Provider type: "s3", "az", "gcs", etc.
-    pub backend_type: String,
+    /// Backend provider. In config files this is `"s3"`, `"azure"` (alias
+    /// `"az"`), or `"gcs"` (alias `"gs"`); an unknown value is rejected when
+    /// the config is parsed rather than on the first request.
+    pub backend_type: BackendType,
 
     /// Optional prefix to prepend to all keys when forwarding.
     pub backend_prefix: Option<String>,
@@ -78,32 +84,60 @@ impl fmt::Debug for BucketConfig {
 }
 
 /// Known backend provider types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Serializes as the canonical lowercase name (`s3`, `azure`, `gcs`).
+/// Deserialization and [`FromStr`] also accept the short aliases `az` and `gs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BackendType {
     /// Amazon S3 or S3-compatible storage.
     S3,
     /// Azure Blob Storage.
+    #[serde(alias = "az")]
     Azure,
     /// Google Cloud Storage.
+    #[serde(alias = "gs")]
     Gcs,
 }
 
-impl BucketConfig {
-    /// Parse the `backend_type` string into a known [`BackendType`].
-    pub fn parsed_backend_type(&self) -> Option<BackendType> {
-        match self.backend_type.as_str() {
-            "s3" => Some(BackendType::S3),
-            "az" | "azure" => Some(BackendType::Azure),
-            "gcs" | "gs" => Some(BackendType::Gcs),
-            _ => None,
+impl BackendType {
+    /// The canonical config-file spelling of this backend type.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::Azure => "azure",
+            Self::Gcs => "gcs",
         }
     }
+}
 
+impl fmt::Display for BackendType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BackendType {
+    type Err = ProxyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "s3" => Ok(Self::S3),
+            "az" | "azure" => Ok(Self::Azure),
+            "gcs" | "gs" => Ok(Self::Gcs),
+            other => Err(ProxyError::ConfigError(format!(
+                "unsupported backend_type: '{other}' (expected s3, azure, or gcs)"
+            ))),
+        }
+    }
+}
+
+impl BucketConfig {
     /// Whether this is an S3 backend. Operations that go through raw signed
     /// HTTP rather than presigned URLs — multipart uploads and batch delete —
     /// are gated on this.
     pub fn is_s3_backend(&self) -> bool {
-        matches!(self.parsed_backend_type(), Some(BackendType::S3))
+        self.backend_type == BackendType::S3
     }
 
     /// Look up a value in `backend_options`.
@@ -126,8 +160,10 @@ pub struct RoleConfig {
     pub trusted_oidc_issuers: Vec<String>,
 
     /// Audience claim values accepted for this role. A token is accepted if its
-    /// `aud` claim matches any entry; empty (or absent/null) means no audience
-    /// restriction. Accepts a single string or a list, and the legacy
+    /// `aud` claim matches any entry. Empty (or absent/null) accepts **no**
+    /// token: the audience is what keeps a token minted for another service
+    /// from being exchanged here, so a role without one is misconfigured, not
+    /// open. Accepts a single string or a list, and the legacy
     /// `required_audience` key, for backward compatibility — set one key or the
     /// other, not both (specifying both is a config error).
     #[serde(
@@ -137,10 +173,20 @@ pub struct RoleConfig {
     )]
     pub required_audiences: Vec<String>,
 
-    /// Conditions on the subject claim (glob patterns).
-    /// e.g., "repo:myorg/myrepo:ref:refs/heads/main"
+    /// Conditions on the subject claim (glob patterns), e.g.
+    /// `"repo:myorg/myrepo:ref:refs/heads/main"`. A token's `sub` must match at
+    /// least one. Empty accepts **no** subject; to accept every subject, say
+    /// so with `"*"`.
     #[serde(default)]
     pub subject_conditions: Vec<String>,
+
+    /// Issuers whose tokens may omit `exp`, because the host tracks their
+    /// validity itself — its own long-lived API keys with server-side
+    /// revocation, say. Tokens from every other issuer must carry `exp`: a
+    /// third-party token with no expiry is an indefinitely replayable
+    /// credential its issuer never meant to issue.
+    #[serde(default)]
+    pub allow_missing_exp_from: Vec<String>,
 
     /// Buckets and prefixes this role can access.
     #[serde(default)]
@@ -164,8 +210,8 @@ where
         Many(Vec<String>),
     }
     // `Option` so an explicit `null` (e.g. legacy `required_audience: null`)
-    // maps to "unrestricted", matching the old `Option<String>` behavior
-    // instead of failing to parse.
+    // parses as an empty list — which accepts no token — rather than failing
+    // to parse; config validation is what reports it.
     Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
         None => vec![],
         Some(OneOrMany::One(s)) => vec![s],
@@ -188,14 +234,32 @@ pub struct AccessScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// Read the current version of an object.
     GetObject,
+    /// Reading a *specific* object version, as opposed to the current one.
+    ///
+    /// A distinct action, mirroring S3's own split between `s3:GetObject` and
+    /// `s3:GetObjectVersion`: a scope that grants reads of an object does not
+    /// thereby grant reads of everything that object used to be. Prefix-scoped
+    /// policy cannot express "may read version X", so a caller must hold this
+    /// action explicitly — a grant of `GetObject` alone denies version-scoped
+    /// reads rather than silently permitting them.
+    GetObjectVersion,
+    /// Read object metadata without the body.
     HeadObject,
+    /// Write an object, including server-side copy destinations.
     PutObject,
+    /// List keys in a bucket.
     ListBucket,
+    /// Start a multipart upload.
     CreateMultipartUpload,
+    /// Upload one part of a multipart upload.
     UploadPart,
+    /// Assemble a multipart upload into an object.
     CompleteMultipartUpload,
+    /// Discard an in-progress multipart upload.
     AbortMultipartUpload,
+    /// Delete an object, including via batch delete.
     DeleteObject,
 }
 
@@ -330,63 +394,135 @@ impl fmt::Debug for BackendCredentials {
 /// used during signature verification.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedIdentity {
+    /// Human-readable name of the credential owner or assumed role session.
     pub principal_name: String,
+    /// The buckets, prefixes, and actions this identity may access.
     pub allowed_scopes: Vec<AccessScope>,
 }
 
 /// Represents the resolved identity after authentication.
 #[derive(Debug, Clone)]
 pub enum ResolvedIdentity {
+    /// No credentials were presented; only buckets with anonymous access apply.
     Anonymous,
+    /// Credentials were verified successfully.
     Authenticated(AuthenticatedIdentity),
 }
 
 /// The parsed S3 operation extracted from an incoming request.
 #[derive(Debug, Clone)]
 pub enum S3Operation {
+    /// `GET /{bucket}/{key}`.
     GetObject {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
+        /// The object version this read will actually return, or `None` for the
+        /// current version.
+        ///
+        /// Set only where the backend read is genuinely version-scoped — today
+        /// that is the source half of a [`CopyObject`](Self::CopyObject), whose
+        /// `x-amz-copy-source` may carry `?versionId=`. A plain `GET` leaves
+        /// this `None` even when the client sends `?versionId=`, because the
+        /// proxy does not address versions on the read path and serves the
+        /// current object regardless; authorizing such a request as versioned
+        /// would describe a read that never happens.
+        ///
+        /// A `Some(_)` here changes the authorization action to
+        /// [`Action::GetObjectVersion`], so the shared policy
+        /// ([`authorize`](crate::auth::authorize)) denies it unless the caller
+        /// holds that action explicitly. Registries with their own policy
+        /// should make the same distinction: this names bytes that are
+        /// otherwise unreachable through the proxy.
+        version: Option<String>,
     },
+    /// `HEAD /{bucket}/{key}`.
     HeadObject {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
     },
+    /// `PUT /{bucket}/{key}` without `x-amz-copy-source`.
     PutObject {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
     },
+    /// `POST /{bucket}/{key}?uploads`.
     CreateMultipartUpload {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
     },
+    /// `PUT /{bucket}/{key}?partNumber=N&uploadId=ID`.
     UploadPart {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
+        /// Backend-issued multipart upload identifier.
         upload_id: String,
+        /// 1-based part number.
         part_number: u32,
     },
+    /// `POST /{bucket}/{key}?uploadId=ID` with a part list in the body.
     CompleteMultipartUpload {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
+        /// Backend-issued multipart upload identifier.
         upload_id: String,
     },
+    /// `DELETE /{bucket}/{key}?uploadId=ID`.
     AbortMultipartUpload {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
+        /// Backend-issued multipart upload identifier.
         upload_id: String,
     },
+    /// `DELETE /{bucket}/{key}`.
     DeleteObject {
+        /// Virtual bucket name.
         bucket: String,
+        /// Object key, percent-decoded.
         key: String,
+    },
+    /// Server-side copy (`PUT /{bucket}/{key}` carrying `x-amz-copy-source`).
+    ///
+    /// Carries both the destination (`bucket`/`key`) and the parsed source
+    /// (`src_bucket`/`src_key`/`src_version`). Unlike every other operation,
+    /// a copy touches two virtual buckets: the destination is authorized as a
+    /// write via [`action`](S3Operation::action) on the main pipeline, and the
+    /// source is authorized as a read separately when the copy is dispatched.
+    CopyObject {
+        /// Destination virtual bucket.
+        bucket: String,
+        /// Destination key.
+        key: String,
+        /// Source virtual bucket, from `x-amz-copy-source`.
+        src_bucket: String,
+        /// Source key (percent-decoded, client-visible), from `x-amz-copy-source`.
+        src_key: String,
+        /// Optional source `versionId` from `x-amz-copy-source`.
+        src_version: Option<String>,
     },
     /// Batch delete (`POST /{bucket}?delete`). The keys to delete live in the
     /// request body, so this operation carries only the bucket — the body is
     /// parsed and each key authorized individually once it arrives.
     DeleteObjects {
+        /// Virtual bucket name.
         bucket: String,
     },
+    /// `GET /{bucket}` (ListObjects / ListObjectsV2).
     ListBucket {
+        /// Virtual bucket name.
         bucket: String,
         /// Raw query string from the incoming request, forwarded to the backend.
         /// The proxy may modify `prefix` (prepend backend_prefix) and inject
@@ -405,7 +541,9 @@ impl S3Operation {
             | S3Operation::ListBucket { .. }
             | S3Operation::ListBuckets => http::Method::GET,
             S3Operation::HeadObject { .. } => http::Method::HEAD,
-            S3Operation::PutObject { .. } | S3Operation::UploadPart { .. } => http::Method::PUT,
+            S3Operation::PutObject { .. }
+            | S3Operation::UploadPart { .. }
+            | S3Operation::CopyObject { .. } => http::Method::PUT,
             S3Operation::DeleteObject { .. } | S3Operation::AbortMultipartUpload { .. } => {
                 http::Method::DELETE
             }
@@ -418,9 +556,17 @@ impl S3Operation {
     /// The authorization action for this operation.
     pub fn action(&self) -> Action {
         match self {
-            S3Operation::GetObject { .. } => Action::GetObject,
+            // A version-scoped read is its own action: it reaches bytes that
+            // are otherwise unreachable, so holding `GetObject` must not imply
+            // it. See `Action::GetObjectVersion`.
+            S3Operation::GetObject { version: None, .. } => Action::GetObject,
+            S3Operation::GetObject {
+                version: Some(_), ..
+            } => Action::GetObjectVersion,
             S3Operation::HeadObject { .. } => Action::HeadObject,
-            S3Operation::PutObject { .. } => Action::PutObject,
+            // A copy's destination is a write; the source read is authorized
+            // separately at dispatch (see `execute_copy`).
+            S3Operation::PutObject { .. } | S3Operation::CopyObject { .. } => Action::PutObject,
             S3Operation::ListBucket { .. } => Action::ListBucket,
             S3Operation::CreateMultipartUpload { .. } => Action::CreateMultipartUpload,
             S3Operation::UploadPart { .. } => Action::UploadPart,
@@ -446,6 +592,7 @@ impl S3Operation {
             | S3Operation::CompleteMultipartUpload { bucket, .. }
             | S3Operation::AbortMultipartUpload { bucket, .. }
             | S3Operation::DeleteObject { bucket, .. }
+            | S3Operation::CopyObject { bucket, .. }
             | S3Operation::DeleteObjects { bucket } => Some(bucket),
             S3Operation::ListBuckets => None,
         }
@@ -461,6 +608,7 @@ impl S3Operation {
             | S3Operation::UploadPart { key, .. }
             | S3Operation::CompleteMultipartUpload { key, .. }
             | S3Operation::AbortMultipartUpload { key, .. }
+            | S3Operation::CopyObject { key, .. }
             | S3Operation::DeleteObject { key, .. } => key,
             S3Operation::ListBucket { .. }
             | S3Operation::ListBuckets
@@ -474,10 +622,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backend_type_parses_canonical_names_and_aliases() {
+        assert_eq!("s3".parse::<BackendType>().unwrap(), BackendType::S3);
+        assert_eq!("azure".parse::<BackendType>().unwrap(), BackendType::Azure);
+        assert_eq!("az".parse::<BackendType>().unwrap(), BackendType::Azure);
+        assert_eq!("gcs".parse::<BackendType>().unwrap(), BackendType::Gcs);
+        assert_eq!("gs".parse::<BackendType>().unwrap(), BackendType::Gcs);
+        assert!(matches!(
+            "ftp".parse::<BackendType>(),
+            Err(ProxyError::ConfigError(_))
+        ));
+    }
+
+    #[test]
+    fn backend_type_serde_accepts_aliases_and_emits_canonical_name() {
+        let parsed: BackendType = serde_json::from_str("\"az\"").unwrap();
+        assert_eq!(parsed, BackendType::Azure);
+        let parsed: BackendType = serde_json::from_str("\"gs\"").unwrap();
+        assert_eq!(parsed, BackendType::Gcs);
+        assert_eq!(
+            serde_json::to_string(&BackendType::Azure).unwrap(),
+            "\"azure\""
+        );
+        assert!(serde_json::from_str::<BackendType>("\"ftp\"").is_err());
+    }
+
+    #[test]
+    fn bucket_config_rejects_unknown_backend_type_at_parse_time() {
+        let err = serde_json::from_str::<BucketConfig>(
+            r#"{"name":"b","backend_type":"ftp","anonymous_access":true}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ftp"), "got: {err}");
+    }
+
+    #[test]
     fn test_action() {
         let op = S3Operation::GetObject {
             bucket: "b".into(),
             key: "k".into(),
+            version: None,
         };
         assert_eq!(op.action(), Action::GetObject);
 
@@ -507,6 +691,7 @@ mod tests {
         let op = S3Operation::GetObject {
             bucket: "my-bucket".into(),
             key: "k".into(),
+            version: None,
         };
         assert_eq!(op.bucket(), Some("my-bucket"));
 
@@ -518,6 +703,7 @@ mod tests {
         let op = S3Operation::GetObject {
             bucket: "b".into(),
             key: "my/key.txt".into(),
+            version: None,
         };
         assert_eq!(op.key(), "my/key.txt");
 
@@ -538,7 +724,7 @@ mod tests {
         backend_options.insert("skip_signature".to_string(), "true".to_string());
         BucketConfig {
             name: "acct:product".to_string(),
-            backend_type: "s3".to_string(),
+            backend_type: BackendType::S3,
             backend_prefix: None,
             anonymous_access: true,
             allowed_roles: vec![],

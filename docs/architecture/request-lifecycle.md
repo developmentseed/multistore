@@ -134,6 +134,7 @@ The handler generates a presigned URL using the backend's `Signer`, then the cor
 
 - Presigned URL TTL: 300 seconds
 - Headers forwarded: `range`, `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since`, `content-type`, `content-length`, `content-md5`, `content-encoding`, `content-disposition`, `cache-control`, `x-amz-content-sha256`
+- `ForwardRequest::accept_encoding` gives the `Accept-Encoding` a runtime should send the backend: `br, gzip` on non-ranged reads (GET/HEAD), so a runtime that would otherwise decode stored `Content-Encoding` bodies passes them through. Runtimes opt in by sending it; only the Cloudflare Workers backend does.
 
 ### `Response(ProxyResult)`
 
@@ -162,8 +163,10 @@ The default value is `multistore/{version}`, where `{version}` is derived from t
 
 ```rust
 let gateway = ProxyGateway::new(backend, bucket_registry, cred_registry, domain)
-    .with_user_agent("myapp/1.0 multistore/0.4.0");
+    .with_user_agent("myapp/1.0 multistore/0.4.0")?;
 ```
+
+`with_user_agent` validates the value up front and returns `ProxyError::ConfigError` if it is not a legal HTTP header value, so a bad setting fails at startup rather than on the first forwarded request.
 
 This is useful for backend access log analysis and debugging.
 

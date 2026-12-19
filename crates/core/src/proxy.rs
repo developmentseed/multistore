@@ -54,7 +54,7 @@ use crate::api::request::{self, HostStyle};
 use crate::api::response::{BucketList, ErrorResponse, ListAllMyBucketsResult};
 use crate::auth;
 use crate::auth::TemporaryCredentialResolver;
-use crate::backend::multipart::{build_backend_url, sign_s3_request};
+use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET};
 use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
 use crate::backend::ProxyBackend;
@@ -67,7 +67,7 @@ use crate::route_handler::{ProxyResponseBody, RequestInfo};
 use crate::router::Router;
 use crate::types::{Action, BucketConfig, ResolvedIdentity, S3Operation};
 use bytes::Bytes;
-use http::{HeaderMap, Method};
+use http::{HeaderMap, HeaderValue, Method};
 use object_store::list::PaginatedListOptions;
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -92,12 +92,22 @@ const SIGNED_AWS_CHUNKED_UNSUPPORTED: &str =
 pub const DEFAULT_USER_AGENT: &str = concat!("multistore/", env!("CARGO_PKG_VERSION"));
 
 /// Headers forwarded (and signed) when streaming an `aws-chunked` upload:
-/// the de-chunk headers S3 needs to reconstruct the payload.
+/// the de-chunk headers S3 needs to reconstruct the payload, plus the
+/// conditional-write preconditions (`if-match`/`if-none-match`). AWS SDKs and
+/// the CLI send `PutObject` bodies as `aws-chunked` by default, so this — not
+/// the presigned path — is where an SDK client's precondition must be honored.
+/// Unlike the presigned path these headers *are* signed (`sign_s3_request`
+/// signs the whole map), so S3 evaluates them and returns 412 on a mismatch.
+/// `if-match`/`if-none-match` don't apply to `UploadPart`, but clients never
+/// send them there, so sharing this list with the part-streaming caller is a
+/// no-op for parts.
 const AWS_CHUNKED_FORWARD_HEADERS: &[&str] = &[
     "content-type",
     "content-encoding",
     "x-amz-decoded-content-length",
     "x-amz-trailer",
+    "if-match",
+    "if-none-match",
 ];
 
 /// Headers forwarded (and signed) when streaming a *plain* (non-aws-chunked)
@@ -169,8 +179,9 @@ pub struct ProxyGateway<B, R, C> {
     /// When true, error responses include full internal details (for development).
     /// When false, server-side errors use generic messages.
     debug_errors: bool,
-    /// User-Agent header value for outbound backend requests.
-    user_agent: String,
+    /// User-Agent header value for outbound backend requests. Validated once
+    /// at configuration time so per-request header construction cannot fail.
+    user_agent: HeaderValue,
     /// When true, responses include a `Server-Timing` header with gateway
     /// processing metrics. Enabled by default.
     server_timing: bool,
@@ -211,7 +222,7 @@ where
             credential_resolver: None,
             router: Router::new(),
             debug_errors: false,
-            user_agent: DEFAULT_USER_AGENT.to_string(),
+            user_agent: HeaderValue::from_static(DEFAULT_USER_AGENT),
             server_timing: true,
             max_request_body_size: None,
         }
@@ -263,9 +274,20 @@ where
     ///
     /// Defaults to [`DEFAULT_USER_AGENT`] (`multistore/{version}`). Use this
     /// to include your application name, e.g. `"myapp/1.0 multistore/0.2.0"`.
-    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
-        self.user_agent = user_agent.into();
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError::ConfigError`] if the value is not a valid HTTP
+    /// header value (e.g. contains a newline). Validating here means the
+    /// per-request header construction can never panic on a bad value.
+    pub fn with_user_agent(
+        mut self,
+        user_agent: impl TryInto<HeaderValue>,
+    ) -> Result<Self, ProxyError> {
+        self.user_agent = user_agent.try_into().map_err(|_| {
+            ProxyError::ConfigError("user agent is not a valid HTTP header value".into())
+        })?;
+        Ok(self)
     }
 
     /// Enable or disable `Server-Timing` headers on responses.
@@ -329,7 +351,14 @@ where
     fn op_needs_buffered_body(&self, req: &RequestInfo<'_>) -> bool {
         let host_style = determine_host_style(req.headers, self.virtual_host_domain.as_deref());
         matches!(
-            request::parse_s3_request(req.method, req.path, req.query, req.headers, host_style),
+            request::parse_s3_request(
+                req.method,
+                req.path,
+                req.query,
+                req.headers,
+                host_style,
+                req.copy_source,
+            ),
             Ok(S3Operation::CreateMultipartUpload { .. }
                 | S3Operation::CompleteMultipartUpload { .. }
                 | S3Operation::AbortMultipartUpload { .. }
@@ -561,7 +590,7 @@ where
                 // re-read late (which would re-expose the cross-request hazard).
                 match prebuffered.take() {
                     Some(bytes) => {
-                        let result = self.handle_with_body(pending, bytes).await;
+                        let result = self.handle_with_body(*pending, bytes).await;
                         let s = result.status;
                         let rb = response_body_bytes(&result.body);
                         (
@@ -679,6 +708,7 @@ where
             req.query,
             req.headers,
             host_style,
+            req.copy_source,
         ) {
             Ok(op) => op,
             Err(err) => return self.error_result(err, req.path, &request_id, req.source_ip),
@@ -861,13 +891,7 @@ where
             }
             .to_xml();
 
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert("content-type", "application/xml".parse().unwrap());
-            return Ok(HandlerAction::Response(ProxyResult {
-                status: 200,
-                headers: resp_headers,
-                body: ProxyResponseBody::from_bytes(Bytes::from(xml)),
-            }));
+            return Ok(HandlerAction::Response(ProxyResult::xml(200, xml)));
         }
 
         // All remaining operations require a bucket config.
@@ -946,11 +970,17 @@ where
                         original_headers,
                         // Standard HTTP entity headers are safe to forward to a
                         // presigned URL: S3 applies them even though they are not
-                        // part of the (host-only) presigned signature. `x-amz-*`
-                        // write headers (metadata, SSE, tagging, storage-class,
-                        // checksums) are deliberately NOT forwarded here — S3
-                        // rejects unsigned `x-amz-*` headers on presigned
-                        // requests, so they need the header-signing path. See
+                        // part of the (host-only) presigned signature. This
+                        // includes the conditional-write preconditions
+                        // `if-match`/`if-none-match` — S3 evaluates them and
+                        // returns 412 on a mismatch (same as the GET/HEAD read
+                        // paths above), giving Icechunk the compare-and-swap it
+                        // needs. `x-amz-*` write headers (metadata, SSE, tagging,
+                        // storage-class, checksums, and the
+                        // `x-amz-copy-source-if-*` copy preconditions) are
+                        // deliberately NOT forwarded here — S3 rejects unsigned
+                        // `x-amz-*` headers on presigned requests, so they need
+                        // the header-signing path. See
                         // .plans/2026-06-23-data-edit-operations-design.md.
                         &[
                             "content-type",
@@ -961,6 +991,8 @@ where
                             "content-language",
                             "cache-control",
                             "expires",
+                            "if-match",
+                            "if-none-match",
                         ],
                         request_id,
                     )
@@ -1028,7 +1060,7 @@ where
             | S3Operation::CompleteMultipartUpload { .. }
             | S3Operation::AbortMultipartUpload { .. } => {
                 Self::require_s3_backend(bucket_config)?;
-                Ok(HandlerAction::NeedsBody(pending()))
+                Ok(HandlerAction::NeedsBody(Box::new(pending())))
             }
             // Batch delete needs the body to read the key list and authorize
             // each key individually.
@@ -1042,7 +1074,39 @@ where
                 // The body is buffered whole; bound it like other uploads. The
                 // key count is additionally capped when the body is parsed.
                 self.check_upload_size(original_headers)?;
-                Ok(HandlerAction::NeedsBody(pending()))
+                Ok(HandlerAction::NeedsBody(Box::new(pending())))
+            }
+            S3Operation::CopyObject {
+                src_bucket,
+                src_key,
+                src_version,
+                ..
+            } => {
+                Self::require_s3_backend(bucket_config)?;
+                // Resolve + authorize the source as a read. Reusing get_bucket
+                // with a synthetic GetObject applies the exact authorization a
+                // real GET of the source object would — the copy's destination
+                // write was already authorized by the main pipeline.
+                let src_op = S3Operation::GetObject {
+                    bucket: src_bucket.clone(),
+                    key: src_key.clone(),
+                    version: src_version.clone(),
+                };
+                let src = self
+                    .bucket_registry
+                    .get_bucket(src_bucket, ctx.identity, &src_op)
+                    .await?;
+                let result = self
+                    .execute_copy(
+                        bucket_config,
+                        &src.config,
+                        operation,
+                        src_key,
+                        src_version.as_deref(),
+                        original_headers,
+                    )
+                    .await?;
+                Ok(HandlerAction::Response(result))
             }
             _ => Err(ProxyError::Internal("unexpected operation".into())),
         }
@@ -1072,7 +1136,7 @@ where
                 fwd_headers.insert(*name, v.clone());
             }
         }
-        fwd_headers.insert(http::header::USER_AGENT, self.user_agent.parse().unwrap());
+        fwd_headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
         Ok(ForwardRequest {
             method,
@@ -1125,13 +1189,13 @@ where
         }
     }
 
-    /// Reject multipart operations on non-S3 backends (an S3-only feature).
+    /// Reject S3-only operations (multipart, server-side copy) on non-S3 backends.
     fn require_s3_backend(config: &BucketConfig) -> Result<(), ProxyError> {
         if config.is_s3_backend() {
             Ok(())
         } else {
             Err(ProxyError::InvalidRequest(format!(
-                "multipart operations not supported for '{}' backends",
+                "operation not supported for '{}' backends",
                 config.backend_type
             )))
         }
@@ -1189,7 +1253,7 @@ where
         if let Some(cl) = original_headers.get(http::header::CONTENT_LENGTH) {
             headers.insert(http::header::CONTENT_LENGTH, cl.clone());
         }
-        headers.insert(http::header::USER_AGENT, self.user_agent.parse().unwrap());
+        headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
         tracing::debug!(
             path = url.path(),
@@ -1320,14 +1384,7 @@ where
             )?
         };
 
-        let mut resp_headers = HeaderMap::new();
-        resp_headers.insert("content-type", "application/xml".parse().unwrap());
-
-        Ok(ProxyResult {
-            status: 200,
-            headers: resp_headers,
-            body: ProxyResponseBody::Bytes(Bytes::from(xml)),
-        })
+        Ok(ProxyResult::xml(200, xml))
     }
 
     /// Execute a multipart operation via raw signed HTTP.
@@ -1352,16 +1409,25 @@ where
         // path signs every header present (see `sign_s3_request`), so forwarding
         // them here is safe — unlike the presigned PutObject path, where S3
         // rejects unsigned `x-amz-*` headers.
+        //
+        // `if-match`/`if-none-match` complete the conditional-write story:
+        // CompleteMultipartUpload honors them too (S3 and MinIO return 412 on a
+        // mismatch), so a large object written via multipart gets the same
+        // compare-and-swap guarantee as a single-shot PutObject. They only
+        // matter on the completion request; `original_headers.get` is `None` on
+        // Create/UploadPart/Abort, so listing them here is a no-op there.
         for (name, val) in pending.original_headers.iter() {
             let n = name.as_str();
-            if matches!(n, "content-type" | "content-length" | "content-md5")
-                || n.starts_with("x-amz-checksum")
+            if matches!(
+                n,
+                "content-type" | "content-length" | "content-md5" | "if-match" | "if-none-match"
+            ) || n.starts_with("x-amz-checksum")
                 || n == "x-amz-sdk-checksum-algorithm"
             {
                 headers.insert(name.clone(), val.clone());
             }
         }
-        headers.insert(http::header::USER_AGENT, self.user_agent.parse().unwrap());
+        headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
         let payload_hash = if body.is_empty() {
             UNSIGNED_PAYLOAD.to_string()
@@ -1440,7 +1506,7 @@ where
             let backend_url = build_backend_url(config, &pending.operation)?;
 
             let mut headers = HeaderMap::new();
-            headers.insert("content-type", "application/xml".parse().unwrap());
+            headers.insert("content-type", HeaderValue::from_static("application/xml"));
             // S3 requires a Content-MD5 (or trailing checksum) on DeleteObjects.
             headers.insert(
                 "content-md5",
@@ -1448,7 +1514,7 @@ where
                     .parse()
                     .map_err(|_| ProxyError::Internal("invalid content-md5 header".into()))?,
             );
-            headers.insert(http::header::USER_AGENT, self.user_agent.parse().unwrap());
+            headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
             let payload_hash = hash_payload(&backend_body);
             sign_s3_request(
@@ -1496,14 +1562,164 @@ where
         }
 
         let xml = delete::build_delete_result(&deleted_client, &errors, quiet);
-        let mut resp_headers = HeaderMap::new();
-        resp_headers.insert("content-type", "application/xml".parse().unwrap());
+        Ok(ProxyResult::xml(200, xml))
+    }
+
+    /// Execute a server-side copy (`CopyObject`) via raw signed HTTP.
+    ///
+    /// The copy is delegated to the backend S3: a signed `PUT` to the
+    /// destination key carries `x-amz-copy-source` pointing at the source's
+    /// backend bucket/key. Only same-endpoint copies are supported (see
+    /// [`same_s3_endpoint`]) — a native S3 copy cannot reach across two
+    /// distinct backends.
+    ///
+    /// The backend's `CopyObjectResult` XML (and any 4xx/5xx, including the
+    /// "error embedded in a 200" case) is passed straight through: it carries
+    /// only an ETag + LastModified, neither of which needs rewriting.
+    async fn execute_copy(
+        &self,
+        dest_config: &BucketConfig,
+        src_config: &BucketConfig,
+        operation: &S3Operation,
+        src_key: &str,
+        src_version: Option<&str>,
+        original_headers: &HeaderMap,
+    ) -> Result<ProxyResult, ProxyError> {
+        // ponytail: cross-store copy rejected, not streamed. A native S3 copy
+        // needs one endpoint that can read the source and write the
+        // destination. Upgrade path: proxy-side read-then-write streaming
+        // (with >5 GB handling and 200-embedded-error detection) when a real
+        // cross-store use case appears.
+        if !same_s3_endpoint(src_config, dest_config) {
+            return Err(ProxyError::NotImplemented(
+                "cross-store copy (source and destination on different backends) is not supported"
+                    .into(),
+            ));
+        }
+
+        let copy_source = build_copy_source_header(src_config, src_key, src_version)?;
+        let backend_url = build_backend_url(dest_config, operation)?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            copy_source.parse().map_err(|_| {
+                ProxyError::Internal("invalid x-amz-copy-source header value".into())
+            })?,
+        );
+        // Forward the copy-relevant client headers. Every header here is signed
+        // by `sign_s3_request`, so unlike the presigned PUT path, `x-amz-*`
+        // headers are safe to pass through.
+        for (name, val) in original_headers.iter() {
+            if is_copy_forward_header(name.as_str()) {
+                headers.insert(name.clone(), val.clone());
+            }
+        }
+        headers.insert(http::header::USER_AGENT, self.user_agent.clone());
+
+        // Empty request body: sign the hash of the empty payload.
+        let payload_hash = hash_payload(&[]);
+        sign_s3_request(
+            &Method::PUT,
+            &backend_url,
+            &mut headers,
+            dest_config,
+            &payload_hash,
+        )?;
+
+        let raw_resp = self
+            .backend
+            .send_raw(Method::PUT, backend_url, headers, Bytes::new())
+            .await?;
+
+        tracing::debug!(status = raw_resp.status, "copy backend response");
+
         Ok(ProxyResult {
-            status: 200,
-            headers: resp_headers,
-            body: ProxyResponseBody::from_bytes(Bytes::from(xml)),
+            status: raw_resp.status,
+            headers: filter_response_headers(&raw_resp.headers),
+            body: ProxyResponseBody::from_bytes(raw_resp.body),
         })
     }
+}
+
+/// Whether two bucket configs sit on the same S3 endpoint, such that a native
+/// server-side copy from one to the other is possible.
+///
+/// Requires both to be S3 backends sharing an endpoint and region — then a
+/// `PUT` signed for the destination endpoint can name the source bucket in
+/// `x-amz-copy-source` and S3 performs the copy internally. The bucket names
+/// may differ (cross-bucket copy within one account).
+///
+/// Credentials are deliberately *not* compared. The copy is signed with the
+/// destination's credentials and the source config contributes only its bucket
+/// name and prefix, so the source's own credentials are never used. Comparing
+/// them is also unobservable here: a credential-injecting middleware (e.g.
+/// `AwsBackendAuth`, which swaps `auth_type=oidc` for minted STS keys) only
+/// runs against the destination config in the dispatch context, so the source
+/// still carries its unresolved form and the two could never match. Whether
+/// the destination's credentials may read the source is an IAM question, and
+/// S3 answers it with `AccessDenied` — which passes through to the client.
+/// Authorization of the caller is unaffected: the source is separately
+/// authorized as a read against the caller's identity before we get here.
+fn same_s3_endpoint(a: &BucketConfig, b: &BucketConfig) -> bool {
+    a.is_s3_backend()
+        && b.is_s3_backend()
+        && a.option("endpoint") == b.option("endpoint")
+        && a.option("region") == b.option("region")
+}
+
+/// Build the backend `x-amz-copy-source` header value for a same-store copy:
+/// `/{backend_bucket}/{encoded backend key}[?versionId=id]`.
+///
+/// The key is mapped into the source's backend key space (prefix applied) and
+/// percent-encoded with the same strict set S3 uses for canonical paths.
+fn build_copy_source_header(
+    src_config: &BucketConfig,
+    src_key: &str,
+    src_version: Option<&str>,
+) -> Result<String, ProxyError> {
+    let src_bucket = src_config.option("bucket_name").unwrap_or("");
+    if src_bucket.is_empty() {
+        return Err(ProxyError::NotImplemented(
+            "copy from a backend without a bucket name is not supported".into(),
+        ));
+    }
+    let backend_key = apply_backend_prefix(src_config, src_key);
+    let encoded_key =
+        percent_encoding::utf8_percent_encode(&backend_key, S3_PATH_ENCODE_SET).to_string();
+    let mut value = format!("/{src_bucket}/{encoded_key}");
+    if let Some(version) = src_version {
+        value.push_str("?versionId=");
+        value.push_str(version);
+    }
+    Ok(value)
+}
+
+/// Client request headers forwarded (and signed) onto a backend CopyObject PUT.
+/// The copy-source header itself and the client's own SigV4 headers
+/// (`authorization`, `x-amz-date`, `x-amz-content-sha256`, session token) are
+/// deliberately excluded — the request is re-signed for the backend.
+fn is_copy_forward_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type"
+            | "content-disposition"
+            | "content-encoding"
+            | "content-language"
+            | "cache-control"
+            | "expires"
+            | "x-amz-metadata-directive"
+            | "x-amz-tagging-directive"
+            | "x-amz-tagging"
+            | "x-amz-acl"
+            | "x-amz-storage-class"
+            | "x-amz-website-redirect-location"
+            | "x-amz-copy-source-if-match"
+            | "x-amz-copy-source-if-none-match"
+            | "x-amz-copy-source-if-modified-since"
+            | "x-amz-copy-source-if-unmodified-since"
+    ) || name.starts_with("x-amz-meta-")
+        || name.starts_with("x-amz-server-side-encryption")
 }
 
 impl<B, R, C> Dispatch for ProxyGateway<B, R, C>
@@ -1533,15 +1749,7 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
 
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
     let xml = ErrorResponse::from_proxy_error(err, resource, request_id, debug).to_xml();
-    let body = ProxyResponseBody::from_bytes(Bytes::from(xml));
-    let mut headers = HeaderMap::new();
-    headers.insert("content-type", "application/xml".parse().unwrap());
-
-    ProxyResult {
-        status: err.status_code(),
-        headers,
-        body,
-    }
+    ProxyResult::xml(err.status_code(), xml)
 }
 
 /// Build an object_store Path from a bucket config and client-visible key.
@@ -1618,1099 +1826,4 @@ fn content_md5(body: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::response::BucketEntry;
-    use crate::backend::RawResponse;
-    use crate::registry::{BucketRegistry, CredentialRegistry, ResolvedBucket};
-    use crate::types::{ResolvedIdentity, RoleConfig, StoredCredential};
-    use object_store::list::PaginatedListStore;
-    use object_store::signer::Signer;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    // ── Mocks ───────────────────────────────────────────────────────
-
-    #[derive(Clone)]
-    struct MockBackend;
-
-    impl ProxyBackend for MockBackend {
-        type ResponseBody = ();
-        type Body = ();
-
-        async fn forward(
-            &self,
-            _request: ForwardRequest,
-            _body: (),
-        ) -> Result<ForwardResponse<()>, ProxyError> {
-            unimplemented!("not needed for resolve_request tests")
-        }
-
-        fn create_paginated_store(
-            &self,
-            _config: &BucketConfig,
-        ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
-            unimplemented!("not needed for forward tests")
-        }
-
-        fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
-            // Build a real S3 signer from the test config — produces a valid presigned URL.
-            crate::backend::build_signer(config)
-        }
-
-        async fn send_raw(
-            &self,
-            _method: http::Method,
-            _url: String,
-            _headers: HeaderMap,
-            _body: Bytes,
-        ) -> Result<RawResponse, ProxyError> {
-            unimplemented!("not needed for forward tests")
-        }
-    }
-
-    #[derive(Clone)]
-    struct MockRegistry;
-
-    impl BucketRegistry for MockRegistry {
-        async fn get_bucket(
-            &self,
-            name: &str,
-            _identity: &ResolvedIdentity,
-            _operation: &S3Operation,
-        ) -> Result<ResolvedBucket, ProxyError> {
-            Ok(ResolvedBucket {
-                config: test_bucket_config(name),
-                list_rewrite: None,
-                display_name: None,
-            })
-        }
-
-        async fn list_buckets(
-            &self,
-            _identity: &ResolvedIdentity,
-        ) -> Result<Vec<BucketEntry>, ProxyError> {
-            Ok(vec![])
-        }
-    }
-
-    #[derive(Clone)]
-    struct MockCreds;
-
-    impl CredentialRegistry for MockCreds {
-        async fn get_credential(
-            &self,
-            _access_key_id: &str,
-        ) -> Result<Option<StoredCredential>, ProxyError> {
-            Ok(None)
-        }
-
-        async fn get_role(&self, _role_id: &str) -> Result<Option<RoleConfig>, ProxyError> {
-            Ok(None)
-        }
-    }
-
-    fn test_bucket_config(name: &str) -> BucketConfig {
-        let mut backend_options = HashMap::new();
-        backend_options.insert(
-            "endpoint".into(),
-            "https://s3.us-east-1.amazonaws.com".into(),
-        );
-        backend_options.insert("bucket_name".into(), "backend-bucket".into());
-        backend_options.insert("region".into(), "us-east-1".into());
-        backend_options.insert("access_key_id".into(), "AKIAIOSFODNN7EXAMPLE".into());
-        backend_options.insert(
-            "secret_access_key".into(),
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
-        );
-        // A bucket named `azure-*` resolves to a non-S3 backend so tests can
-        // exercise the non-S3 rejection paths; everything else is S3.
-        let backend_type = if name.starts_with("azure") {
-            "azure"
-        } else {
-            "s3"
-        };
-        BucketConfig {
-            name: name.to_string(),
-            backend_type: backend_type.into(),
-            backend_prefix: None,
-            anonymous_access: true,
-            allowed_roles: vec![],
-            backend_options,
-        }
-    }
-
-    fn run<F: std::future::Future>(f: F) -> F::Output {
-        futures::executor::block_on(f)
-    }
-
-    fn gateway() -> ProxyGateway<MockBackend, MockRegistry, MockCreds> {
-        ProxyGateway::new(MockBackend, MockRegistry, MockCreds, None)
-    }
-
-    // ── Tests ───────────────────────────────────────────────────────
-
-    #[test]
-    fn get_forward_preserves_range_header() {
-        run(async {
-            let gw = gateway();
-            let mut headers = HeaderMap::new();
-            headers.insert("range", "bytes=0-99".parse().unwrap());
-            let action = gw
-                .resolve_request(Method::GET, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    assert_eq!(fwd.method, Method::GET);
-                    assert_eq!(
-                        fwd.headers.get("range").map(|v| v.to_str().unwrap()),
-                        Some("bytes=0-99"),
-                        "GET forward should pass through the Range header"
-                    );
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    #[test]
-    fn head_forward_preserves_range_header() {
-        run(async {
-            let gw = gateway();
-            let mut headers = HeaderMap::new();
-            headers.insert("range", "bytes=0-1023".parse().unwrap());
-            let action = gw
-                .resolve_request(Method::HEAD, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    assert_eq!(fwd.method, Method::HEAD);
-                    assert_eq!(
-                        fwd.headers.get("range").map(|v| v.to_str().unwrap()),
-                        Some("bytes=0-1023"),
-                        "HEAD forward should pass through the Range header"
-                    );
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    // -- User-Agent tests ----------------------------------------------------
-
-    #[test]
-    fn forward_includes_user_agent_header() {
-        run(async {
-            let gw = gateway();
-            let headers = HeaderMap::new();
-            let action = gw
-                .resolve_request(Method::GET, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    let ua = fwd
-                        .headers
-                        .get(http::header::USER_AGENT)
-                        .expect("forward should include User-Agent header");
-                    assert!(
-                        ua.to_str().unwrap().starts_with("multistore/"),
-                        "User-Agent should start with 'multistore/', got: {}",
-                        ua.to_str().unwrap()
-                    );
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    #[test]
-    fn put_forward_includes_user_agent_header() {
-        run(async {
-            let gw = gateway();
-            let mut headers = HeaderMap::new();
-            headers.insert("content-type", "application/octet-stream".parse().unwrap());
-            let action = gw
-                .resolve_request(Method::PUT, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    let ua = fwd
-                        .headers
-                        .get(http::header::USER_AGENT)
-                        .expect("PUT forward should include User-Agent header");
-                    assert!(
-                        ua.to_str().unwrap().starts_with("multistore/"),
-                        "User-Agent should start with 'multistore/', got: {}",
-                        ua.to_str().unwrap()
-                    );
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    #[test]
-    fn delete_forward_includes_user_agent_header() {
-        run(async {
-            let gw = gateway();
-            let headers = HeaderMap::new();
-            let action = gw
-                .resolve_request(Method::DELETE, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    let ua = fwd
-                        .headers
-                        .get(http::header::USER_AGENT)
-                        .expect("DELETE forward should include User-Agent header");
-                    assert_eq!(ua.to_str().unwrap(), DEFAULT_USER_AGENT);
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    #[test]
-    fn custom_user_agent_is_used_in_forward() {
-        run(async {
-            let gw = gateway().with_user_agent("myapp/1.0 multistore/0.2.0");
-            let headers = HeaderMap::new();
-            let action = gw
-                .resolve_request(Method::GET, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    let ua = fwd
-                        .headers
-                        .get(http::header::USER_AGENT)
-                        .expect("forward should include User-Agent header");
-                    assert_eq!(ua.to_str().unwrap(), "myapp/1.0 multistore/0.2.0");
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    #[test]
-    fn multipart_needs_body_then_includes_user_agent() {
-        run(async {
-            let gw = gateway();
-            let headers = HeaderMap::new();
-            let action = gw
-                .resolve_request(
-                    Method::POST,
-                    "/test-bucket/key.txt",
-                    Some("uploads"),
-                    &headers,
-                    None,
-                )
-                .await;
-
-            // CreateMultipartUpload should return NeedsBody
-            assert!(
-                matches!(action, HandlerAction::NeedsBody(_)),
-                "CreateMultipartUpload should return NeedsBody"
-            );
-        });
-    }
-
-    // -- Max upload size (EntityTooLarge) ------------------------------------
-
-    #[test]
-    fn put_over_max_body_size_is_rejected() {
-        run(async {
-            let gw = gateway().with_max_request_body_size(1024);
-            let mut headers = HeaderMap::new();
-            headers.insert("content-length", "2048".parse().unwrap());
-            let action = gw
-                .resolve_request(Method::PUT, "/test-bucket/big.bin", None, &headers, None)
-                .await;
-            match action {
-                HandlerAction::Response(r) => assert_eq!(
-                    r.status, 400,
-                    "oversized PUT should be rejected with EntityTooLarge (400)"
-                ),
-                other => panic!(
-                    "expected Response, got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    #[test]
-    fn put_under_max_body_size_forwards() {
-        run(async {
-            let gw = gateway().with_max_request_body_size(1_000_000);
-            let mut headers = HeaderMap::new();
-            headers.insert("content-length", "1024".parse().unwrap());
-            let action = gw
-                .resolve_request(Method::PUT, "/test-bucket/ok.bin", None, &headers, None)
-                .await;
-            assert!(
-                matches!(action, HandlerAction::Forward(_)),
-                "PUT within the limit should forward"
-            );
-        });
-    }
-
-    #[test]
-    fn put_with_no_limit_forwards_large_body() {
-        run(async {
-            let gw = gateway(); // default: no proxy-enforced limit
-            let mut headers = HeaderMap::new();
-            headers.insert("content-length", "999999999".parse().unwrap());
-            let action = gw
-                .resolve_request(Method::PUT, "/test-bucket/huge.bin", None, &headers, None)
-                .await;
-            assert!(
-                matches!(action, HandlerAction::Forward(_)),
-                "with no limit configured, large PUT should still forward"
-            );
-        });
-    }
-
-    /// An aws-chunked unsigned-payload upload (the modern aws-cli default) is
-    /// re-signed for the backend and streamed through — not buffered, not
-    /// presigned. The forwarded request reuses the streaming sentinel and
-    /// carries a fresh backend Authorization plus the de-chunk headers.
-    fn unsigned_aws_chunked_headers() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert("content-encoding", "aws-chunked".parse().unwrap());
-        headers.insert(
-            "x-amz-content-sha256",
-            "STREAMING-UNSIGNED-PAYLOAD-TRAILER".parse().unwrap(),
-        );
-        headers.insert("content-length", "52".parse().unwrap());
-        headers.insert("x-amz-decoded-content-length", "7".parse().unwrap());
-        headers.insert("x-amz-trailer", "x-amz-checksum-crc64nvme".parse().unwrap());
-        headers
-    }
-
-    #[test]
-    fn put_unsigned_aws_chunked_streams_via_resign() {
-        run(async {
-            let gw = gateway();
-            let headers = unsigned_aws_chunked_headers();
-            let action = gw
-                .resolve_request(Method::PUT, "/test-bucket/test.md", None, &headers, None)
-                .await;
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    assert_eq!(fwd.method, Method::PUT);
-                    // Re-signed seed reusing the streaming sentinel (not decoded).
-                    assert_eq!(
-                        fwd.headers.get("x-amz-content-sha256").unwrap(),
-                        "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
-                    );
-                    // De-chunk headers preserved, fresh backend auth attached.
-                    assert_eq!(fwd.headers.get("content-encoding").unwrap(), "aws-chunked");
-                    assert!(fwd.headers.contains_key("x-amz-decoded-content-length"));
-                    assert!(fwd.headers.contains_key("authorization"));
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    #[test]
-    fn put_signed_aws_chunked_is_rejected() {
-        run(async {
-            let gw = gateway();
-            let mut headers = HeaderMap::new();
-            headers.insert("content-encoding", "aws-chunked".parse().unwrap());
-            headers.insert(
-                "x-amz-content-sha256",
-                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD".parse().unwrap(),
-            );
-            let action = gw
-                .resolve_request(Method::PUT, "/test-bucket/test.md", None, &headers, None)
-                .await;
-            match action {
-                HandlerAction::Response(r) => assert_eq!(
-                    r.status, 501,
-                    "signed aws-chunked uploads should be rejected with NotImplemented"
-                ),
-                other => panic!(
-                    "expected Response(501), got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    #[test]
-    fn upload_part_unsigned_aws_chunked_streams_via_resign() {
-        run(async {
-            let gw = gateway();
-            let headers = unsigned_aws_chunked_headers();
-            let action = gw
-                .resolve_request(
-                    Method::PUT,
-                    "/test-bucket/key.bin",
-                    Some("partNumber=1&uploadId=abc"),
-                    &headers,
-                    None,
-                )
-                .await;
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    // The arm-specific behavior: the part query must survive into
-                    // the forwarded backend URL (otherwise S3 treats it as a PUT).
-                    let q = fwd.url.query().unwrap_or("");
-                    assert!(
-                        q.contains("partNumber=1") && q.contains("uploadId=abc"),
-                        "UploadPart forward must carry partNumber/uploadId, got query {q:?}"
-                    );
-                    assert_eq!(
-                        fwd.headers.get("x-amz-content-sha256").unwrap(),
-                        "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
-                    );
-                }
-                other => panic!(
-                    "expected Forward (stream via re-sign, not buffer), got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    #[test]
-    fn streaming_put_on_non_s3_backend_is_rejected() {
-        run(async {
-            let gw = gateway();
-            let headers = unsigned_aws_chunked_headers();
-            // `azure-bucket` resolves to a non-S3 backend (see test_bucket_config).
-            // A streaming upload there has no presign or seed-sign path, so it
-            // must reject cleanly rather than mis-route into S3 signing.
-            let action = gw
-                .resolve_request(Method::PUT, "/azure-bucket/test.md", None, &headers, None)
-                .await;
-            match action {
-                HandlerAction::Response(r) => assert_eq!(
-                    r.status, 400,
-                    "aws-chunked PUT to a non-S3 backend should be rejected, not mis-signed"
-                ),
-                other => panic!(
-                    "expected Response(400), got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    #[test]
-    fn upload_part_over_max_body_size_is_rejected() {
-        run(async {
-            let gw = gateway().with_max_request_body_size(1024);
-            let mut headers = HeaderMap::new();
-            headers.insert("content-length", "5000".parse().unwrap());
-            let action = gw
-                .resolve_request(
-                    Method::PUT,
-                    "/test-bucket/key.bin",
-                    Some("partNumber=1&uploadId=abc"),
-                    &headers,
-                    None,
-                )
-                .await;
-            match action {
-                HandlerAction::Response(r) => assert_eq!(
-                    r.status, 400,
-                    "oversized UploadPart should be rejected with EntityTooLarge (400)"
-                ),
-                other => panic!(
-                    "expected Response, got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    /// A plain (non-aws-chunked) part streams through with UNSIGNED-PAYLOAD
-    /// header signing instead of being buffered, carrying the part query and
-    /// preserving the client's checksum header so S3 still validates integrity.
-    #[test]
-    fn upload_part_plain_streams_unsigned_preserving_checksum() {
-        run(async {
-            let gw = gateway();
-            let mut headers = HeaderMap::new();
-            headers.insert("content-length", "7".parse().unwrap());
-            headers.insert("x-amz-checksum-crc32", "AAAAAA==".parse().unwrap());
-            let action = gw
-                .resolve_request(
-                    Method::PUT,
-                    "/test-bucket/key.bin",
-                    Some("partNumber=2&uploadId=xyz"),
-                    &headers,
-                    None,
-                )
-                .await;
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    let q = fwd.url.query().unwrap_or("");
-                    assert!(
-                        q.contains("partNumber=2") && q.contains("uploadId=xyz"),
-                        "plain UploadPart must carry partNumber/uploadId, got {q:?}"
-                    );
-                    // Streamed, not buffered: the seed is signed UNSIGNED-PAYLOAD.
-                    assert_eq!(
-                        fwd.headers.get("x-amz-content-sha256").unwrap(),
-                        "UNSIGNED-PAYLOAD"
-                    );
-                    // Checksum forwarded (and signed) so S3 validates the part.
-                    assert_eq!(fwd.headers.get("x-amz-checksum-crc32").unwrap(), "AAAAAA==");
-                }
-                other => panic!(
-                    "expected Forward (stream, not buffer), got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    /// The eager-collect classifier must match exactly the operations that
-    /// resolve to `NeedsBody` — multipart control ops and batch delete — and
-    /// must exclude the zero-copy streaming/read ops.
-    #[test]
-    fn op_needs_buffered_body_matches_needsbody_ops() {
-        let gw = gateway();
-        let h = HeaderMap::new();
-        let buffered = |m: &Method, path: &'static str, q: Option<&'static str>| {
-            gw.op_needs_buffered_body(&RequestInfo::new(m, path, q, &h, None))
-        };
-
-        // Multipart control ops + batch delete buffer their (small) body.
-        assert!(buffered(&Method::POST, "/test-bucket/key", Some("uploads")));
-        assert!(buffered(
-            &Method::POST,
-            "/test-bucket/key",
-            Some("uploadId=abc")
-        ));
-        assert!(buffered(
-            &Method::DELETE,
-            "/test-bucket/key",
-            Some("uploadId=abc")
-        ));
-        assert!(buffered(&Method::POST, "/test-bucket", Some("delete")));
-
-        // Streamed / read ops never buffer.
-        assert!(!buffered(&Method::PUT, "/test-bucket/key", None));
-        assert!(!buffered(
-            &Method::PUT,
-            "/test-bucket/key",
-            Some("partNumber=1&uploadId=abc")
-        ));
-        assert!(!buffered(&Method::GET, "/test-bucket/key", None));
-        assert!(!buffered(&Method::GET, "/test-bucket", None));
-    }
-
-    // -- Middleware test types -----------------------------------------------
-
-    struct BlockMiddleware;
-
-    impl crate::middleware::Middleware for BlockMiddleware {
-        async fn handle<'a>(
-            &'a self,
-            _ctx: crate::middleware::DispatchContext<'a>,
-            _next: crate::middleware::Next<'a>,
-        ) -> Result<HandlerAction, ProxyError> {
-            Ok(HandlerAction::Response(ProxyResult {
-                status: 429,
-                headers: HeaderMap::new(),
-                body: ProxyResponseBody::Empty,
-            }))
-        }
-    }
-
-    struct PassMiddleware;
-
-    impl crate::middleware::Middleware for PassMiddleware {
-        async fn handle<'a>(
-            &'a self,
-            ctx: crate::middleware::DispatchContext<'a>,
-            next: crate::middleware::Next<'a>,
-        ) -> Result<HandlerAction, ProxyError> {
-            next.run(ctx).await
-        }
-    }
-
-    // -- Middleware integration tests ----------------------------------------
-
-    #[test]
-    fn middleware_short_circuits_request() {
-        run(async {
-            let gw = gateway().with_middleware(BlockMiddleware);
-            let headers = HeaderMap::new();
-            let action = gw
-                .resolve_request(Method::GET, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Response(resp) => {
-                    assert_eq!(resp.status, 429, "blocking middleware should return 429");
-                }
-                other => panic!(
-                    "expected Response, got {:?}",
-                    std::mem::discriminant(&other)
-                ),
-            }
-        });
-    }
-
-    #[test]
-    fn middleware_passthrough_allows_request() {
-        run(async {
-            let gw = gateway().with_middleware(PassMiddleware);
-            let headers = HeaderMap::new();
-            let action = gw
-                .resolve_request(Method::GET, "/test-bucket/key.txt", None, &headers, None)
-                .await;
-
-            match action {
-                HandlerAction::Forward(fwd) => {
-                    assert_eq!(
-                        fwd.method,
-                        Method::GET,
-                        "passthrough middleware should allow normal forwarding"
-                    );
-                }
-                other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
-            }
-        });
-    }
-
-    // -- Server-Timing tests --------------------------------------------------
-
-    /// Mock backend that returns a canned ForwardResponse.
-    #[derive(Clone)]
-    struct ForwardMockBackend;
-
-    impl ProxyBackend for ForwardMockBackend {
-        type ResponseBody = ();
-        type Body = ();
-
-        async fn forward(
-            &self,
-            _request: ForwardRequest,
-            _body: (),
-        ) -> Result<ForwardResponse<()>, ProxyError> {
-            Ok(ForwardResponse {
-                status: 200,
-                headers: HeaderMap::new(),
-                body: (),
-                content_length: Some(0),
-            })
-        }
-
-        fn create_paginated_store(
-            &self,
-            _config: &BucketConfig,
-        ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
-            unimplemented!()
-        }
-
-        fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
-            crate::backend::build_signer(config)
-        }
-
-        async fn send_raw(
-            &self,
-            _method: http::Method,
-            _url: String,
-            _headers: HeaderMap,
-            _body: Bytes,
-        ) -> Result<RawResponse, ProxyError> {
-            unimplemented!()
-        }
-    }
-
-    fn forward_gateway() -> ProxyGateway<ForwardMockBackend, MockRegistry, MockCreds> {
-        ProxyGateway::new(ForwardMockBackend, MockRegistry, MockCreds, None)
-    }
-
-    fn extract_server_timing(response: &GatewayResponse<()>) -> Option<String> {
-        let headers = match response {
-            GatewayResponse::Response(r) => &r.headers,
-            GatewayResponse::Forward(f) => &f.headers,
-        };
-        headers
-            .get("server-timing")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-    }
-
-    #[test]
-    fn server_timing_present_on_forward_response() {
-        run(async {
-            let gw = forward_gateway();
-            let headers = HeaderMap::new();
-            let req = RequestInfo::new(&Method::GET, "/test-bucket/key.txt", None, &headers, None);
-            let response = gw
-                .handle_request(&req, (), |_| async { Ok::<_, String>(Bytes::new()) })
-                .await;
-
-            let timing = extract_server_timing(&response)
-                .expect("forwarded response should have Server-Timing header");
-            assert!(
-                timing.contains("total;dur="),
-                "should contain total: {timing}"
-            );
-            assert!(
-                timing.contains("dispatch;dur="),
-                "should contain dispatch: {timing}"
-            );
-            assert!(
-                timing.contains("backend;dur="),
-                "should contain backend: {timing}"
-            );
-        });
-    }
-
-    #[test]
-    fn server_timing_present_on_error_response() {
-        run(async {
-            let gw = forward_gateway();
-            let headers = HeaderMap::new();
-            // Request for a non-existent path that triggers an error response
-            let req = RequestInfo::new(&Method::GET, "/", None, &headers, None);
-            let response = gw
-                .handle_request(&req, (), |_| async { Ok::<_, String>(Bytes::new()) })
-                .await;
-
-            let timing = extract_server_timing(&response)
-                .expect("error response should have Server-Timing header");
-            assert!(
-                timing.contains("total;dur="),
-                "should contain total: {timing}"
-            );
-        });
-    }
-
-    #[test]
-    fn server_timing_disabled_when_configured() {
-        run(async {
-            let gw = forward_gateway().with_server_timing(false);
-            let headers = HeaderMap::new();
-            let req = RequestInfo::new(&Method::GET, "/test-bucket/key.txt", None, &headers, None);
-            let response = gw
-                .handle_request(&req, (), |_| async { Ok::<_, String>(Bytes::new()) })
-                .await;
-
-            assert!(
-                extract_server_timing(&response).is_none(),
-                "Server-Timing should not be present when disabled"
-            );
-        });
-    }
-
-    // -- Batch delete (DeleteObjects) -----------------------------------------
-
-    /// Backend that captures the forwarded delete body and returns a canned
-    /// `DeleteResult` marking `allowed/a.txt` deleted.
-    #[derive(Clone)]
-    struct DeleteMockBackend {
-        captured: Arc<std::sync::Mutex<Option<Bytes>>>,
-    }
-
-    impl ProxyBackend for DeleteMockBackend {
-        type ResponseBody = ();
-        type Body = ();
-
-        async fn forward(
-            &self,
-            _request: ForwardRequest,
-            _body: (),
-        ) -> Result<ForwardResponse<()>, ProxyError> {
-            unimplemented!()
-        }
-
-        fn create_paginated_store(
-            &self,
-            _config: &BucketConfig,
-        ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
-            unimplemented!()
-        }
-
-        fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
-            crate::backend::build_signer(config)
-        }
-
-        async fn send_raw(
-            &self,
-            _method: http::Method,
-            _url: String,
-            _headers: HeaderMap,
-            body: Bytes,
-        ) -> Result<RawResponse, ProxyError> {
-            *self.captured.lock().unwrap() = Some(body);
-            Ok(RawResponse {
-                status: 200,
-                headers: HeaderMap::new(),
-                body: Bytes::from_static(
-                    b"<?xml version=\"1.0\"?><DeleteResult><Deleted><Key>allowed/a.txt</Key></Deleted></DeleteResult>",
-                ),
-            })
-        }
-    }
-
-    #[test]
-    fn batch_delete_filters_unauthorized_keys_per_key() {
-        use crate::types::{AccessScope, AuthenticatedIdentity};
-        run(async {
-            let captured = Arc::new(std::sync::Mutex::new(None));
-            let backend = DeleteMockBackend {
-                captured: captured.clone(),
-            };
-            let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
-
-            let identity = ResolvedIdentity::Authenticated(AuthenticatedIdentity {
-                principal_name: "tester".into(),
-                allowed_scopes: vec![AccessScope {
-                    bucket: "test-bucket".into(),
-                    prefixes: vec!["allowed/".into()],
-                    actions: vec![Action::DeleteObject],
-                }],
-            });
-
-            let pending = PendingRequest {
-                operation: S3Operation::DeleteObjects {
-                    bucket: "test-bucket".into(),
-                },
-                bucket_config: test_bucket_config("test-bucket"),
-                original_headers: HeaderMap::new(),
-                request_id: "rid".into(),
-                identity,
-            };
-
-            let body = Bytes::from_static(
-                br#"<Delete><Object><Key>allowed/a.txt</Key></Object><Object><Key>denied/b.txt</Key></Object></Delete>"#,
-            );
-
-            let result = gw.handle_with_body(pending, body).await;
-            assert_eq!(result.status, 200);
-
-            let xml = match result.body {
-                ProxyResponseBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
-                ProxyResponseBody::Empty => panic!("expected a body"),
-            };
-            // Authorized key deleted; unauthorized key reported as AccessDenied.
-            assert!(
-                xml.contains("<Deleted><Key>allowed/a.txt</Key></Deleted>"),
-                "{xml}"
-            );
-            assert!(xml.contains("<Key>denied/b.txt</Key>"), "{xml}");
-            assert!(xml.contains("<Code>AccessDenied</Code>"), "{xml}");
-
-            // The denied key must never be forwarded to the backend.
-            let sent = captured
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("backend was called");
-            let sent = String::from_utf8(sent.to_vec()).unwrap();
-            assert!(sent.contains("allowed/a.txt"), "forwarded body: {sent}");
-            assert!(
-                !sent.contains("denied/b.txt"),
-                "denied key leaked to backend: {sent}"
-            );
-        });
-    }
-
-    #[test]
-    fn batch_delete_all_denied_skips_backend() {
-        use crate::types::{AccessScope, AuthenticatedIdentity};
-        run(async {
-            let captured = Arc::new(std::sync::Mutex::new(None));
-            let backend = DeleteMockBackend {
-                captured: captured.clone(),
-            };
-            let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
-
-            // Scope grants only a different prefix → every requested key is denied.
-            let identity = ResolvedIdentity::Authenticated(AuthenticatedIdentity {
-                principal_name: "tester".into(),
-                allowed_scopes: vec![AccessScope {
-                    bucket: "test-bucket".into(),
-                    prefixes: vec!["other/".into()],
-                    actions: vec![Action::DeleteObject],
-                }],
-            });
-
-            let pending = PendingRequest {
-                operation: S3Operation::DeleteObjects {
-                    bucket: "test-bucket".into(),
-                },
-                bucket_config: test_bucket_config("test-bucket"),
-                original_headers: HeaderMap::new(),
-                request_id: "rid".into(),
-                identity,
-            };
-
-            let body =
-                Bytes::from_static(br#"<Delete><Object><Key>secret/a.txt</Key></Object></Delete>"#);
-            let result = gw.handle_with_body(pending, body).await;
-            assert_eq!(result.status, 200);
-            // Backend must not be contacted when nothing is authorized.
-            assert!(
-                captured.lock().unwrap().is_none(),
-                "backend should be skipped"
-            );
-        });
-    }
-
-    /// Backend that captures the headers forwarded to `send_raw`.
-    #[derive(Clone)]
-    struct CaptureHeadersBackend {
-        captured: Arc<std::sync::Mutex<Option<HeaderMap>>>,
-    }
-
-    impl ProxyBackend for CaptureHeadersBackend {
-        type ResponseBody = ();
-        type Body = ();
-
-        async fn forward(
-            &self,
-            _request: ForwardRequest,
-            _body: (),
-        ) -> Result<ForwardResponse<()>, ProxyError> {
-            unimplemented!()
-        }
-
-        fn create_paginated_store(
-            &self,
-            _config: &BucketConfig,
-        ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
-            unimplemented!()
-        }
-
-        fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
-            crate::backend::build_signer(config)
-        }
-
-        async fn send_raw(
-            &self,
-            _method: http::Method,
-            _url: String,
-            headers: HeaderMap,
-            _body: Bytes,
-        ) -> Result<RawResponse, ProxyError> {
-            *self.captured.lock().unwrap() = Some(headers);
-            Ok(RawResponse {
-                status: 200,
-                headers: HeaderMap::new(),
-                body: Bytes::new(),
-            })
-        }
-    }
-
-    /// Regression guard: modern AWS CLI/SDK enable CRC32 integrity checksums by
-    /// default, so CompleteMultipartUpload carries `x-amz-checksum-*` headers.
-    /// They must be forwarded to *and signed for* the backend — dropping them
-    /// leaves the upload with no checksum context and S3 fails the completion
-    /// with `InvalidPart`.
-    #[test]
-    fn complete_multipart_forwards_and_signs_checksum_headers() {
-        use crate::types::AuthenticatedIdentity;
-        run(async {
-            let captured = Arc::new(std::sync::Mutex::new(None));
-            let backend = CaptureHeadersBackend {
-                captured: captured.clone(),
-            };
-            let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
-
-            let mut original_headers = HeaderMap::new();
-            original_headers.insert("content-type", "application/xml".parse().unwrap());
-            original_headers.insert("x-amz-checksum-crc32", "AAAAAA==".parse().unwrap());
-            original_headers.insert("x-amz-checksum-type", "FULL_OBJECT".parse().unwrap());
-            original_headers.insert("x-amz-sdk-checksum-algorithm", "CRC32".parse().unwrap());
-            // The client's own credentials must never be forwarded; the proxy
-            // re-signs with the backend creds.
-            original_headers.insert(
-                "authorization",
-                "AWS4-HMAC-SHA256 client-bogus".parse().unwrap(),
-            );
-
-            let pending = PendingRequest {
-                operation: S3Operation::CompleteMultipartUpload {
-                    bucket: "test-bucket".into(),
-                    key: "big.dmg".into(),
-                    upload_id: "upload-1".into(),
-                },
-                bucket_config: test_bucket_config("test-bucket"),
-                original_headers,
-                request_id: "rid".into(),
-                identity: ResolvedIdentity::Authenticated(AuthenticatedIdentity {
-                    principal_name: "tester".into(),
-                    allowed_scopes: vec![],
-                }),
-            };
-
-            let body = Bytes::from_static(
-                br#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"abc"</ETag><ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part></CompleteMultipartUpload>"#,
-            );
-
-            let result = gw.handle_with_body(pending, body).await;
-            assert_eq!(result.status, 200);
-
-            let sent = captured
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("backend was called");
-
-            // 1. The checksum headers reach the backend.
-            assert_eq!(sent.get("x-amz-checksum-crc32").unwrap(), "AAAAAA==");
-            assert_eq!(sent.get("x-amz-checksum-type").unwrap(), "FULL_OBJECT");
-            assert_eq!(sent.get("x-amz-sdk-checksum-algorithm").unwrap(), "CRC32");
-
-            // 2. The client's Authorization is replaced by a fresh proxy signature.
-            let auth = sent.get("authorization").unwrap().to_str().unwrap();
-            assert!(
-                auth.starts_with("AWS4-HMAC-SHA256 Credential="),
-                "expected re-signed Authorization, got: {auth}"
-            );
-
-            // 3. The checksum headers are part of SignedHeaders — without this S3
-            //    ignores them and the completion fails with InvalidPart.
-            assert!(
-                auth.contains("x-amz-checksum-crc32")
-                    && auth.contains("x-amz-checksum-type")
-                    && auth.contains("x-amz-sdk-checksum-algorithm"),
-                "checksum headers missing from SignedHeaders: {auth}"
-            );
-        });
-    }
-
-    #[test]
-    fn object_path_is_byte_faithful() {
-        let config = test_bucket_config("test");
-        for key in ["report*.pdf", "100%.txt", "a~b#c.bin", "dir/%3D-lit.txt"] {
-            let path = build_object_path(&config, key).unwrap();
-            assert_eq!(path.as_ref(), key, "logical key must not be rewritten");
-        }
-    }
-
-    #[test]
-    fn object_path_applies_backend_prefix_byte_faithfully() {
-        let mut config = test_bucket_config("test");
-        config.backend_prefix = Some("data/".into());
-        let path = build_object_path(&config, "report*.pdf").unwrap();
-        assert_eq!(path.as_ref(), "data/report*.pdf");
-    }
-
-    #[test]
-    fn object_path_rejects_degenerate_segments() {
-        let config = test_bucket_config("test");
-        for key in ["a//b.txt", "a/./b.txt", "a/../b.txt"] {
-            let err = build_object_path(&config, key).unwrap_err();
-            assert_eq!(err.status_code(), 400, "key {key:?} must be a 400");
-        }
-    }
-}
+mod tests;

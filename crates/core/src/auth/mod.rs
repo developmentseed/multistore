@@ -12,8 +12,8 @@ pub mod sigv4;
 pub use authorize::{authorize, key_authorized};
 pub use identity::resolve_identity;
 pub use sigv4::{
-    is_presigned, parse_sigv4_auth, parse_sigv4_presigned, verify_sigv4_presigned,
-    verify_sigv4_signature, PresignedSig, SigV4Auth,
+    constant_time_eq, is_presigned, parse_sigv4_auth, parse_sigv4_presigned,
+    verify_sigv4_presigned, verify_sigv4_signature, PresignedSig, SigV4Auth,
 };
 
 use crate::error::ProxyError;
@@ -25,6 +25,10 @@ use crate::types::TemporaryCredentials;
 /// Implementations handle token decryption/lookup. The core proxy calls this
 /// during identity resolution without knowing the token format.
 pub trait TemporaryCredentialResolver: MaybeSend + MaybeSync {
+    /// Resolve a session token into its temporary credentials.
+    ///
+    /// Returns `Ok(None)` when the token is well-formed but unknown or
+    /// expired, and an error when it cannot be decoded at all.
     fn resolve(&self, token: &str) -> Result<Option<TemporaryCredentials>, ProxyError>;
 }
 

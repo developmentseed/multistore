@@ -12,6 +12,10 @@
 //! If an object_store upgrade changes its path encoding, these tests are
 //! the loud alarm.
 
+// Integration tests: `allow-unwrap-in-tests` only covers `#[test]` fns and
+// `#[cfg(test)]` modules, not helper fns in a test crate.
+#![allow(clippy::unwrap_used)]
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -54,7 +58,7 @@ fn bucket_config(with_creds: bool) -> BucketConfig {
     }
     BucketConfig {
         name: "test".into(),
-        backend_type: "s3".into(),
+        backend_type: multistore::types::BackendType::S3,
         backend_prefix: None,
         anonymous_access: !with_creds,
         allowed_roles: vec![],
