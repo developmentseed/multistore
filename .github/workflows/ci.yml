@@ -129,8 +129,8 @@ jobs:
       - name: Build worker
         working-directory: examples/cf-workers
         run: |
-          # worker-build ^0.8 to match worker 0.8.x in Cargo.toml.
-          cargo install worker-build --version "^0.8"
+          # worker-build ^0.9 to match worker 0.9.x in Cargo.toml.
+          cargo install worker-build --version "^0.9"
           worker-build --release
 
       - name: Write .dev.vars
