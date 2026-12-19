@@ -62,7 +62,7 @@ let req = RequestInfo::new(&method, &rewrite.path, query, &headers, None)
 
 Either way the backend's 412 passes through unchanged.
 
-**SSE-C writes are rejected.** A `PutObject`, `CreateMultipartUpload` or `UploadPart` carrying any `x-amz-server-side-encryption-customer-*` header returns `501 NotImplemented`. The other dropped `x-amz-*` headers lose a setting; dropping these loses the encryption itself. S3 would store the object unencrypted, and the client would believe it was protected by its own key. Rejecting the request is the honest answer until SSE-C is supported. Supporting it would take:
+**SSE-C writes are rejected.** A `PutObject`, `CreateMultipartUpload` or `UploadPart` carrying any `x-amz-server-side-encryption-customer-*` header returns `501 NotImplemented`. The other dropped `x-amz-*` headers lose a setting; dropping these loses the encryption itself. S3 would store the object unencrypted, and the client would believe it was protected by its own key. Supporting it would take:
 
 - **`aws-chunked` `PutObject` and `UploadPart`**: add the `x-amz-server-side-encryption*` headers to `AWS_CHUNKED_FORWARD_HEADERS` (this path signs every forwarded header).
 - **Multipart control requests**: forward the same headers on `CreateMultipartUpload` in `execute_multipart` (also a signing path).
