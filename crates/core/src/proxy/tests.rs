@@ -441,6 +441,66 @@ fn put_unsigned_aws_chunked_streams_via_resign() {
     });
 }
 
+/// Writes asking for encryption the proxy would silently drop (SSE-C, or a
+/// named KMS key) return 501, whether the parameter is a header or in the query.
+#[test]
+fn unforwardable_sse_writes_are_rejected_501() {
+    run(async {
+        let gw = gateway();
+        let ssec = "x-amz-server-side-encryption-customer-algorithm";
+        let kms = "x-amz-server-side-encryption-aws-kms-key-id";
+        for (method, query, header) in [
+            (Method::PUT, None, Some(ssec)),             // PutObject
+            (Method::POST, Some("uploads"), Some(ssec)), // CreateMultipartUpload
+            (Method::PUT, Some("partNumber=1&uploadId=abc"), Some(ssec)), // UploadPart
+            (Method::PUT, None, Some(kms)),
+            (
+                Method::PUT,
+                Some("x-amz-server-side-encryption-customer-algorithm=AES256"),
+                None,
+            ),
+            (
+                Method::PUT,
+                Some("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id=k"),
+                None,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(h) = header {
+                headers.insert(h, "x".parse().unwrap());
+            }
+            let action = gw
+                .resolve_request(
+                    method.clone(),
+                    "/test-bucket/test.md",
+                    query,
+                    &headers,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(action, HandlerAction::Response(r) if r.status == 501),
+                "{method} {query:?} {header:?}"
+            );
+        }
+    });
+}
+
+/// A bare `x-amz-server-side-encryption` (SSE-S3/KMS with the bucket default
+/// key) is still accepted: tools send it by default and the bucket default applies.
+#[test]
+fn bare_sse_write_is_not_rejected() {
+    run(async {
+        let gw = gateway();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-server-side-encryption", "AES256".parse().unwrap());
+        let action = gw
+            .resolve_request(Method::PUT, "/test-bucket/test.md", None, &headers, None)
+            .await;
+        assert!(matches!(action, HandlerAction::Forward(_)));
+    });
+}
+
 #[test]
 fn put_signed_aws_chunked_is_rejected() {
     run(async {

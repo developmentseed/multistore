@@ -762,6 +762,33 @@ where
             None
         };
 
+        // ponytail: encryption the write paths would silently drop (SSE-C, a
+        // named KMS key) is rejected, not supported. Plan: docs/reference/operations.md.
+        if matches!(
+            operation,
+            S3Operation::PutObject { .. }
+                | S3Operation::CreateMultipartUpload { .. }
+                | S3Operation::UploadPart { .. }
+        ) {
+            let query_names = req
+                .query
+                .unwrap_or("")
+                .split('&')
+                .map(|p| p.split('=').next().unwrap_or(""));
+            if req
+                .headers
+                .keys()
+                .map(|n| n.as_str())
+                .chain(query_names)
+                .any(is_unforwardable_sse_param)
+            {
+                let err = ProxyError::NotImplemented(
+                    "SSE-C and named SSE-KMS keys are not supported on writes".into(),
+                );
+                return self.error_result(err, req.path, &request_id, req.source_ip);
+            }
+        }
+
         // Build middleware context
         let ctx = DispatchContext {
             identity: &identity,
@@ -1701,6 +1728,15 @@ fn build_copy_source_header(
         value.push_str(version);
     }
     Ok(value)
+}
+
+/// SSE parameters (header or query name) that no write path forwards and whose
+/// loss changes the encryption: SSE-C keys, and a named KMS key or context.
+fn is_unforwardable_sse_param(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-amz-server-side-encryption-customer-")
+        || name == "x-amz-server-side-encryption-aws-kms-key-id"
+        || name == "x-amz-server-side-encryption-context"
 }
 
 /// Client request headers forwarded (and signed) onto a backend CopyObject PUT.
