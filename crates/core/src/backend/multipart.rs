@@ -37,7 +37,16 @@ pub fn build_backend_url(
     config: &BucketConfig,
     operation: &S3Operation,
 ) -> Result<String, ProxyError> {
-    let endpoint = config.option("endpoint").unwrap_or("");
+    // `endpoint` is optional for S3 buckets: without one, derive AWS's regional
+    // endpoint the same way the presigned (`object_store`) path does, so both
+    // paths address the same backend.
+    let endpoint = match config.option("endpoint") {
+        Some(e) if !e.is_empty() => e.to_string(),
+        _ => format!(
+            "https://s3.{}.amazonaws.com",
+            config.option("region").unwrap_or("us-east-1")
+        ),
+    };
     let base = endpoint.trim_end_matches('/');
     let bucket = config.option("bucket_name").unwrap_or("");
     let bucket_is_empty = bucket.is_empty();
@@ -177,6 +186,31 @@ mod tests {
             allowed_roles: vec![],
             backend_options,
         }
+    }
+
+    /// `endpoint` is optional for S3 buckets (derived from `region`), so a
+    /// region-only config must still produce an absolute URL — otherwise a
+    /// versioned read or multipart call fails with a 500 "invalid backend URL".
+    #[test]
+    fn endpoint_is_derived_from_region_when_omitted() {
+        let mut config = test_bucket_config();
+        config.backend_options.remove("endpoint");
+        config
+            .backend_options
+            .insert("region".into(), "eu-west-2".into());
+        let op = S3Operation::GetObject {
+            bucket: "test".into(),
+            key: "obj.txt".into(),
+            version: Some("v42".into()),
+        };
+
+        let url = build_backend_url(&config, &op).unwrap();
+
+        assert_eq!(
+            url,
+            "https://s3.eu-west-2.amazonaws.com/my-backend-bucket/obj.txt?versionId=v42"
+        );
+        assert!(Url::parse(&url).is_ok());
     }
 
     #[test]
