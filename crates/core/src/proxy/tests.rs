@@ -441,6 +441,44 @@ fn put_unsigned_aws_chunked_streams_via_resign() {
     });
 }
 
+/// SSE-C writes are rejected rather than silently stored unencrypted: the
+/// write paths don't forward `x-amz-server-side-encryption-customer-*`, so
+/// accepting them would store plaintext while the client believes the object
+/// is encrypted under its key.
+#[test]
+fn sse_c_writes_are_rejected_501() {
+    run(async {
+        let gw = gateway();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-server-side-encryption-customer-algorithm",
+            "AES256".parse().unwrap(),
+        );
+        for (method, query) in [
+            (Method::PUT, None),                              // PutObject
+            (Method::POST, Some("uploads")),                  // CreateMultipartUpload
+            (Method::PUT, Some("partNumber=1&uploadId=abc")), // UploadPart
+        ] {
+            let action = gw
+                .resolve_request(
+                    method.clone(),
+                    "/test-bucket/test.md",
+                    query,
+                    &headers,
+                    None,
+                )
+                .await;
+            match action {
+                HandlerAction::Response(r) => assert_eq!(r.status, 501, "{method} {query:?}"),
+                other => panic!(
+                    "{method} {query:?}: expected Response(501), got {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
+        }
+    });
+}
+
 #[test]
 fn put_signed_aws_chunked_is_rejected() {
     run(async {

@@ -918,6 +918,26 @@ where
             identity: ctx.identity.clone(),
         };
 
+        // ponytail: SSE-C on writes is rejected, not supported. The write paths
+        // don't forward `x-amz-server-side-encryption-customer-*`, so accepting
+        // the request would store plaintext while the client believes the
+        // object is encrypted under its key. Supporting it means forwarding and
+        // signing these headers on every write path (presigned PutObject can't
+        // carry them); see docs/reference/operations.md.
+        if matches!(
+            operation,
+            S3Operation::PutObject { .. }
+                | S3Operation::CreateMultipartUpload { .. }
+                | S3Operation::UploadPart { .. }
+        ) && original_headers.keys().any(|n| {
+            n.as_str()
+                .starts_with("x-amz-server-side-encryption-customer-")
+        }) {
+            return Err(ProxyError::NotImplemented(
+                "SSE-C (customer-provided encryption keys) is not supported on writes".into(),
+            ));
+        }
+
         match operation {
             S3Operation::GetObject { key, .. } => {
                 let fwd = self
