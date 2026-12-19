@@ -1219,3 +1219,64 @@ fn presigned_future_dated_is_rejected() {
     .unwrap_err();
     assert!(matches!(err, ProxyError::AccessDenied), "{err:?}");
 }
+
+#[test]
+fn presigned_slightly_future_dated_is_accepted() {
+    // Signer's clock 30s ahead of ours: within S3's 15-minute tolerance.
+    let ahead = chrono::Utc::now() + chrono::Duration::seconds(30);
+    assert!(resolve_presigned_at(
+        &ahead.format("%Y%m%d").to_string(),
+        &ahead.format("%Y%m%dT%H%M%SZ").to_string(),
+        60,
+    )
+    .is_ok());
+}
+
+#[test]
+fn presigned_unsigned_amz_header_is_rejected() {
+    run(async {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let (date_stamp, amz_date) = now_stamps();
+        let config = MockConfig::with_credential(secret);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "s3.example.com".parse().unwrap());
+        let query = sign_presigned(
+            &http::Method::PUT,
+            "/test-bucket/upload.bin",
+            "s3.example.com",
+            "AKIAIOSFODNN7EXAMPLE",
+            secret,
+            &date_stamp,
+            &amz_date,
+            "us-east-1",
+            3600,
+            None,
+        );
+        // Would turn the presigned PUT into a CopyObject.
+        headers.insert(
+            "x-amz-copy-source",
+            "/private-bucket/secret.csv".parse().unwrap(),
+        );
+        let err = resolve_identity(
+            &http::Method::PUT,
+            "/test-bucket/upload.bin",
+            &query,
+            &headers,
+            &config,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::AccessDenied), "{err:?}");
+    });
+}
+
+#[test]
+fn presigned_without_signed_host_is_rejected() {
+    let query = "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+        &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20240101%2Fus-east-1%2Fs3%2Faws4_request\
+        &X-Amz-Date=20240101T000000Z&X-Amz-Expires=60\
+        &X-Amz-SignedHeaders=x-amz-meta-foo&X-Amz-Signature=abc";
+    let err = sigv4::parse_sigv4_presigned(query).unwrap_err();
+    assert!(matches!(err, ProxyError::InvalidRequest(_)), "{err:?}");
+}

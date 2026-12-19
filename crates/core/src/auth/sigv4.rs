@@ -108,8 +108,17 @@ pub fn parse_sigv4_presigned(query: &str) -> Result<PresignedSig, ProxyError> {
         .parse::<u64>()
         .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Expires".into()))?;
 
+    let auth = build_sigv4_auth(&credential, &signed_headers, &signature)?;
+    // As in S3: without `host` the URL would verify on any deployment that
+    // shares the credential.
+    if !auth.signed_headers.iter().any(|h| h == "host") {
+        return Err(ProxyError::InvalidRequest(
+            "X-Amz-SignedHeaders must include host".into(),
+        ));
+    }
+
     Ok(PresignedSig {
-        auth: build_sigv4_auth(&credential, &signed_headers, &signature)?,
+        auth,
         amz_date,
         expires,
         session_token: query_param(query, "X-Amz-Security-Token").map(|v| decode(&v)),
@@ -151,15 +160,22 @@ pub fn verify_sigv4_signature(
 /// Differs from header auth: `X-Amz-Signature` is excluded from the canonical
 /// query, the payload hash is the literal `UNSIGNED-PAYLOAD`, and the
 /// string-to-sign date comes from the `X-Amz-Date` query param.
+///
+/// Before checking the signature this also enforces what the signature alone
+/// can't: the URL's validity window and that every `x-amz-*` header on the
+/// request was signed. Errors are returned for those; `Ok(false)` means only
+/// that the signature didn't match.
 pub fn verify_sigv4_presigned(
     method: &http::Method,
     uri_path: &str,
     query_string: &str,
     headers: &HeaderMap,
-    auth: &SigV4Auth,
+    presigned: &PresignedSig,
     secret_access_key: &str,
-    amz_date: &str,
 ) -> Result<bool, ProxyError> {
+    check_presigned_window(&presigned.amz_date, presigned.expires)?;
+    check_amz_headers_signed(headers, &presigned.auth)?;
+
     // Canonical query is every param except the signature itself, sorted.
     let stripped: String = query_string
         .split('&')
@@ -172,11 +188,79 @@ pub fn verify_sigv4_presigned(
         uri_path,
         &canonical_query,
         headers,
-        auth,
+        &presigned.auth,
         secret_access_key,
         "UNSIGNED-PAYLOAD",
-        amz_date,
+        &presigned.amz_date,
     )
+}
+
+/// Longest presigned-URL lifetime accepted, in seconds (7 days, matching S3).
+const MAX_PRESIGNED_EXPIRES: u64 = 604_800;
+
+/// Reject a presigned request outside `[X-Amz-Date, X-Amz-Date + X-Amz-Expires]`.
+///
+/// Like S3, a signing time up to 15 minutes ahead of our clock is tolerated
+/// (signer clock drift); the trailing edge gets only a few seconds. The
+/// `X-Amz-Expires` cap also keeps the date arithmetic far from overflow on
+/// unauthenticated input.
+fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), ProxyError> {
+    const FUTURE_SKEW: chrono::Duration = chrono::Duration::minutes(15);
+    const EXPIRY_SKEW: chrono::Duration = chrono::Duration::seconds(5);
+
+    if expires_secs > MAX_PRESIGNED_EXPIRES {
+        return Err(ProxyError::InvalidRequest(format!(
+            "X-Amz-Expires must be at most {MAX_PRESIGNED_EXPIRES} seconds"
+        )));
+    }
+    let signed = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+        .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Date".into()))?
+        .and_utc();
+    let now = chrono::Utc::now();
+
+    if now + FUTURE_SKEW < signed {
+        tracing::warn!(%amz_date, "presigned URL not yet valid");
+        return Err(ProxyError::AccessDenied);
+    }
+    if now > signed + chrono::Duration::seconds(expires_secs as i64) + EXPIRY_SKEW {
+        tracing::warn!(%amz_date, expires_secs, "presigned URL expired");
+        return Err(ProxyError::ExpiredCredentials);
+    }
+    Ok(())
+}
+
+/// Reject `x-amz-*` request headers the URL didn't sign (S3's
+/// `HeadersNotSigned`). Unsigned, they could change what a presigned request
+/// does, e.g. `x-amz-copy-source` turns a presigned PUT into a CopyObject.
+fn check_amz_headers_signed(headers: &HeaderMap, auth: &SigV4Auth) -> Result<(), ProxyError> {
+    if let Some(name) = headers
+        .keys()
+        .map(|k| k.as_str())
+        .find(|name| name.starts_with("x-amz-") && !auth.signed_headers.iter().any(|h| h == name))
+    {
+        tracing::warn!(
+            header = name,
+            "presigned request carries an unsigned x-amz-* header"
+        );
+        return Err(ProxyError::AccessDenied);
+    }
+    Ok(())
+}
+
+/// The query string with the `X-Amz-Signature` and `X-Amz-Security-Token`
+/// values replaced by `REDACTED`, for logging. A logged presigned URL is
+/// otherwise a working bearer credential until it expires.
+pub(crate) fn redact_query(query: &str) -> String {
+    query
+        .split('&')
+        .map(|p| match p.split_once('=') {
+            Some((k @ ("X-Amz-Signature" | "X-Amz-Security-Token"), _)) => {
+                format!("{k}=REDACTED")
+            }
+            _ => p.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// Shared core: reconstruct the canonical request, derive the signing key, and
@@ -386,6 +470,14 @@ mod tests {
         assert_eq!(
             canonicalize_query_string("versionId=v1&delete"),
             "delete=&versionId=v1"
+        );
+    }
+
+    #[test]
+    fn redact_query_hides_signature_and_token() {
+        assert_eq!(
+            super::redact_query("a=1&X-Amz-Signature=abc&X-Amz-Security-Token=t&b"),
+            "a=1&X-Amz-Signature=REDACTED&X-Amz-Security-Token=REDACTED&b"
         );
     }
 

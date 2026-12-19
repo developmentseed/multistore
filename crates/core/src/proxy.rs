@@ -694,7 +694,7 @@ where
             request_id = %request_id,
             method = %req.method,
             path = %req.path,
-            query = ?req.query,
+            query = ?req.query.map(crate::auth::sigv4::redact_query),
             "incoming request"
         );
 

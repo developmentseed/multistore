@@ -7,7 +7,7 @@
 
 use super::sigv4::{
     constant_time_eq, is_presigned, parse_sigv4_auth, parse_sigv4_presigned,
-    verify_sigv4_presigned, verify_sigv4_signature, SigV4Auth,
+    verify_sigv4_presigned, verify_sigv4_signature, PresignedSig, SigV4Auth,
 };
 use super::TemporaryCredentialResolver;
 use crate::error::ProxyError;
@@ -20,9 +20,8 @@ use http::HeaderMap;
 enum SigMode {
     /// `Authorization` header. Payload hash comes from `x-amz-content-sha256`.
     Header { payload_hash: String },
-    /// Presigned query string. Date comes from the `X-Amz-Date` query param;
-    /// payload hash is always `UNSIGNED-PAYLOAD`.
-    Presigned { amz_date: String },
+    /// Presigned query string; verification also enforces its validity window.
+    Presigned(PresignedSig),
 }
 
 /// Resolve the identity of an incoming request.
@@ -40,7 +39,7 @@ pub async fn resolve_identity<C: CredentialRegistry>(
 ) -> Result<ResolvedIdentity, ProxyError> {
     // Parse SigV4 material from the header or, failing that, a presigned query.
     // The tail below (resolve → verify → Authenticated) is mode-agnostic.
-    let (sig, mode, session_token): (SigV4Auth, SigMode, Option<String>) =
+    let (sig, session_token, mode): (SigV4Auth, Option<String>, SigMode) =
         if let Some(auth_header) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
             let sig = parse_sigv4_auth(auth_header)?;
             // For streaming uploads the payload hash is the UNSIGNED-PAYLOAD or
@@ -55,16 +54,13 @@ pub async fn resolve_identity<C: CredentialRegistry>(
                 .get("x-amz-security-token")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
-            (sig, SigMode::Header { payload_hash }, token)
+            (sig, token, SigMode::Header { payload_hash })
         } else if is_presigned(query_string) {
             let presigned = parse_sigv4_presigned(query_string)?;
-            check_presigned_expiry(&presigned.amz_date, presigned.expires)?;
             (
-                presigned.auth,
-                SigMode::Presigned {
-                    amz_date: presigned.amz_date,
-                },
-                presigned.session_token,
+                presigned.auth.clone(),
+                presigned.session_token.clone(),
+                SigMode::Presigned(presigned),
             )
         } else {
             return Ok(ResolvedIdentity::Anonymous);
@@ -82,15 +78,9 @@ pub async fn resolve_identity<C: CredentialRegistry>(
                 secret,
                 payload_hash,
             ),
-            SigMode::Presigned { amz_date } => verify_sigv4_presigned(
-                method,
-                uri_path,
-                query_string,
-                headers,
-                &sig,
-                secret,
-                amz_date,
-            ),
+            SigMode::Presigned(presigned) => {
+                verify_sigv4_presigned(method, uri_path, query_string, headers, presigned, secret)
+            }
         }
     };
 
@@ -159,36 +149,3 @@ pub async fn resolve_identity<C: CredentialRegistry>(
 
     Err(ProxyError::AccessDenied)
 }
-
-/// Reject a presigned request outside its signing window.
-///
-/// The window is `[X-Amz-Date, X-Amz-Date + X-Amz-Expires]`, with a few seconds
-/// of clock-skew tolerance on both edges. `X-Amz-Expires` is capped at
-/// [`MAX_PRESIGNED_EXPIRES`] (7 days, as in S3), which also keeps the date
-/// arithmetic below far from overflow on unauthenticated input.
-fn check_presigned_expiry(amz_date: &str, expires_secs: u64) -> Result<(), ProxyError> {
-    const SKEW: chrono::Duration = chrono::Duration::seconds(5);
-
-    if expires_secs > MAX_PRESIGNED_EXPIRES {
-        return Err(ProxyError::InvalidRequest(format!(
-            "X-Amz-Expires must be at most {MAX_PRESIGNED_EXPIRES} seconds"
-        )));
-    }
-    let signed = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
-        .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Date".into()))?
-        .and_utc();
-    let now = chrono::Utc::now();
-
-    if now + SKEW < signed {
-        tracing::warn!(%amz_date, "presigned URL not yet valid");
-        return Err(ProxyError::AccessDenied);
-    }
-    if now > signed + chrono::Duration::seconds(expires_secs as i64) + SKEW {
-        tracing::warn!(%amz_date, expires_secs, "presigned URL expired");
-        return Err(ProxyError::ExpiredCredentials);
-    }
-    Ok(())
-}
-
-/// Longest presigned-URL lifetime accepted, in seconds (7 days, matching S3).
-const MAX_PRESIGNED_EXPIRES: u64 = 604_800;
