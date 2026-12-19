@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.9.0](https://github.com/developmentseed/multistore/compare/v0.8.0...v0.9.0) (2026-12-19)
+
+
+### Features
+
+* **auth:** verify inbound SigV4 presigned URLs ([#125](https://github.com/developmentseed/multistore/issues/125)) ([cd7317d](https://github.com/developmentseed/multistore/commit/cd7317d230c0d4adff90bbc572045228c7f34f6b))
+
+
+### Bug Fixes
+
+* **cf-workers:** send Accept-Encoding on backend reads so stored encodings pass through ([#165](https://github.com/developmentseed/multistore/issues/165)) ([d857803](https://github.com/developmentseed/multistore/commit/d857803072f7a66e9261794676ee37a9268b8dcd))
+* **core:** validate User-Agent up front and stop unwrapping header values ([#152](https://github.com/developmentseed/multistore/issues/152)) ([3ee610c](https://github.com/developmentseed/multistore/commit/3ee610c6077aa3ecd3c0ee349d7bfc08bbdc7f22))
+* **deps:** bump quinn, rustls, serde_json, url and webpki crates to clear cargo audit advisories ([f4120ed](https://github.com/developmentseed/multistore/commit/f4120ede3411eff516291a54546da647935c8f49))
+* **proxy:** reject SSE-C and named-KMS-key writes instead of silently dropping them ([#174](https://github.com/developmentseed/multistore/issues/174)) ([bf8f1fc](https://github.com/developmentseed/multistore/commit/bf8f1fcc44aac840e0d5e35da367f9435c2616a9))
+
 ## [0.8.0](https://github.com/developmentseed/multistore/compare/v0.7.2...v0.8.0) (2026-10-01)
 
 
