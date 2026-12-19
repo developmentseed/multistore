@@ -62,15 +62,15 @@ let req = RequestInfo::new(&method, &rewrite.path, query, &headers, None)
 
 Either way the backend's 412 passes through unchanged.
 
-**SSE-C writes are rejected.** A `PutObject`, `CreateMultipartUpload` or `UploadPart` carrying any `x-amz-server-side-encryption-customer-*` header returns `501 NotImplemented`. The other dropped `x-amz-*` headers lose a setting; dropping these loses the encryption itself. S3 would store the object unencrypted, and the client would believe it was protected by its own key. Supporting it would take:
+**SSE-C and named KMS keys are rejected on writes.** A `PutObject`, `CreateMultipartUpload` or `UploadPart` carrying any `x-amz-server-side-encryption-customer-*`, `x-amz-server-side-encryption-aws-kms-key-id` or `x-amz-server-side-encryption-context` parameter, as a header or in the query string, returns `501 NotImplemented`. The other dropped `x-amz-*` headers lose a setting; dropping these changes the encryption itself. An SSE-C object would be stored unencrypted, and a named KMS key would be replaced by the bucket default, so principals that key's policy excludes could read the object. Either way the client would get a `200` and believe its choice was applied. Supporting these would take:
 
 - **`aws-chunked` `PutObject` and `UploadPart`**: add the `x-amz-server-side-encryption*` headers to `AWS_CHUNKED_FORWARD_HEADERS` (this path signs every forwarded header).
 - **Multipart control requests**: forward the same headers on `CreateMultipartUpload` in `execute_multipart` (also a signing path).
-- **Presigned `PutObject`**: plain-body writes can't carry them, because S3 rejects unsigned `x-amz-*` headers on presigned URLs. Route an SSE-C plain PUT through a header-signing forward instead.
+- **Presigned `PutObject`**: plain-body writes can't carry them, because S3 rejects unsigned `x-amz-*` headers on presigned URLs. Route such a plain PUT through a header-signing forward instead.
 - **Reads and copies**: forward the customer-key headers on `GetObject`/`HeadObject` (presigned today, so the same constraint applies) and the `x-amz-copy-source-server-side-encryption-customer-*` headers on `CopyObject`.
 - **Tests**: MinIO refuses SSE-C over plain HTTP, so regressions need a real-S3 smoke test.
 
-The same silent drop affects SSE-S3/SSE-KMS (`x-amz-server-side-encryption`, `-aws-kms-key-id`). There the bucket's default encryption still applies, so those writes are left alone.
+A bare `x-amz-server-side-encryption` (`AES256` or `aws:kms` with no key named) is still accepted and dropped: tools send it by default, and the bucket's default encryption gives the same result.
 
 ## STS Operations
 
@@ -98,7 +98,7 @@ Handled by OIDC discovery closures (registered on the `Router` via `OidcRouterEx
 > - **Server-side copy is same-endpoint only** — `CopyObject` works when source and destination resolve to the same S3 endpoint and region (see "Server-side copy" above). A copy across endpoints, or `UploadPartCopy`, is rejected with `501 NotImplemented`.
 > - **Path-mapped proxies must map the copy-source** — `CopyObject` names its source in a header, which no URL rewrite touches. Pass the mapped value via `RequestInfo::with_copy_source` or every copy fails with `404 NoSuchBucket` (see "Server-side copy" above).
 > - **`x-amz-*` write headers are dropped** — Object metadata, storage class, tagging, ACLs, SSE, and checksum headers on writes are not forwarded (see "Writes and request headers" above).
-> - **SSE-C writes are rejected** — A write carrying `x-amz-server-side-encryption-customer-*` headers returns `501 NotImplemented` instead of being stored unencrypted (see "Writes and request headers" above).
+> - **SSE-C and named KMS keys are rejected on writes** — A write carrying SSE-C parameters or a specific KMS key returns `501 NotImplemented` instead of being stored without the requested encryption (see "Writes and request headers" above).
 > - **Versioned/MFA delete is not handled** — A `?versionId=` on a delete is ignored; the current object version is deleted.
 > - **Degenerate object keys are rejected** — Keys containing empty, `.`, or `..` path segments (including leading/trailing slashes, e.g. `dir/` folder markers), or ASCII control characters, return `400 InvalidRequest` on every keyed operation. Real S3 accepts such keys; the proxy is deliberately stricter because they cannot be addressed consistently across its presigned and raw-signed backend paths. Batch-delete body keys are exempt, as the remediation route for legacy keys already stored under such names.
 > - **Keys are otherwise byte-faithful** — All other keys (including `*`, `%`, `~`, `#`, unicode) are stored on the backend exactly as sent. Objects written through versions **before 0.6.4** via single presigned PUT with characters in object_store's rewrite set (`*`, `%`, `~`, `#`, `?`, `[`, `]`, ...) were silently stored under percent-encoded names (`a*.bin` as `a%2A.bin`); they remain addressable only by that literal mangled name and need a one-time rename to recover their logical keys.
