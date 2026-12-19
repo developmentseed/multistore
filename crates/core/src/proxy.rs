@@ -1491,6 +1491,7 @@ where
             status: raw_resp.status,
             headers: filter_response_headers(&raw_resp.headers),
             body: ProxyResponseBody::from_bytes(raw_resp.body),
+            error: None,
         })
     }
 
@@ -1673,6 +1674,7 @@ where
             status: raw_resp.status,
             headers: filter_response_headers(&raw_resp.headers),
             body: ProxyResponseBody::from_bytes(raw_resp.body),
+            error: None,
         })
     }
 }
@@ -1793,7 +1795,10 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
 
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
     let xml = ErrorResponse::from_proxy_error(err, resource, request_id, debug).to_xml();
-    ProxyResult::xml(err.status_code(), xml)
+    ProxyResult {
+        error: Some(err.clone()),
+        ..ProxyResult::xml(err.status_code(), xml)
+    }
 }
 
 /// Build an object_store Path from a bucket config and client-visible key.
