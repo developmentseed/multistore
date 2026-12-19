@@ -1148,3 +1148,70 @@ fn query_without_sigv4_params_is_anonymous() {
         ));
     });
 }
+
+/// Resolve a long-lived-credential presigned GET with the given signing time
+/// and expiry window.
+fn resolve_presigned_at(
+    date_stamp: &str,
+    amz_date: &str,
+    expires: u64,
+) -> Result<crate::types::ResolvedIdentity, ProxyError> {
+    run(async {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let config = MockConfig::with_credential(secret);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "s3.example.com".parse().unwrap());
+        let query = sign_presigned(
+            &http::Method::GET,
+            "/test-bucket/key.txt",
+            "s3.example.com",
+            "AKIAIOSFODNN7EXAMPLE",
+            secret,
+            date_stamp,
+            amz_date,
+            "us-east-1",
+            expires,
+            None,
+        );
+        resolve_identity(
+            &http::Method::GET,
+            "/test-bucket/key.txt",
+            &query,
+            &headers,
+            &config,
+            None,
+        )
+        .await
+    })
+}
+
+#[test]
+fn presigned_oversized_expires_is_rejected_without_panic() {
+    let (date_stamp, amz_date) = now_stamps();
+    // Previously overflowed `chrono::Duration::seconds` and panicked.
+    for expires in [604_801, 9_223_372_036_854_775_802, u64::MAX] {
+        let err = resolve_presigned_at(&date_stamp, &amz_date, expires).unwrap_err();
+        assert!(
+            matches!(err, ProxyError::InvalidRequest(_)),
+            "{expires}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn presigned_max_expires_is_accepted() {
+    let (date_stamp, amz_date) = now_stamps();
+    assert!(resolve_presigned_at(&date_stamp, &amz_date, 604_800).is_ok());
+}
+
+#[test]
+fn presigned_future_dated_is_rejected() {
+    let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
+    let err = resolve_presigned_at(
+        &tomorrow.format("%Y%m%d").to_string(),
+        &tomorrow.format("%Y%m%dT%H%M%SZ").to_string(),
+        60,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ProxyError::AccessDenied), "{err:?}");
+}

@@ -160,21 +160,35 @@ pub async fn resolve_identity<C: CredentialRegistry>(
     Err(ProxyError::AccessDenied)
 }
 
-/// Reject a presigned request whose signing window has elapsed.
+/// Reject a presigned request outside its signing window.
 ///
 /// The window is `[X-Amz-Date, X-Amz-Date + X-Amz-Expires]`, with a few seconds
-/// of clock-skew tolerance on the trailing edge.
+/// of clock-skew tolerance on both edges. `X-Amz-Expires` is capped at
+/// [`MAX_PRESIGNED_EXPIRES`] (7 days, as in S3), which also keeps the date
+/// arithmetic below far from overflow on unauthenticated input.
 fn check_presigned_expiry(amz_date: &str, expires_secs: u64) -> Result<(), ProxyError> {
-    const SKEW: i64 = 5;
+    const SKEW: chrono::Duration = chrono::Duration::seconds(5);
 
+    if expires_secs > MAX_PRESIGNED_EXPIRES {
+        return Err(ProxyError::InvalidRequest(format!(
+            "X-Amz-Expires must be at most {MAX_PRESIGNED_EXPIRES} seconds"
+        )));
+    }
     let signed = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
         .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Date".into()))?
         .and_utc();
-    let expiry = signed + chrono::Duration::seconds(expires_secs as i64 + SKEW);
+    let now = chrono::Utc::now();
 
-    if chrono::Utc::now() > expiry {
+    if now + SKEW < signed {
+        tracing::warn!(%amz_date, "presigned URL not yet valid");
+        return Err(ProxyError::AccessDenied);
+    }
+    if now > signed + chrono::Duration::seconds(expires_secs as i64) + SKEW {
         tracing::warn!(%amz_date, expires_secs, "presigned URL expired");
         return Err(ProxyError::ExpiredCredentials);
     }
     Ok(())
 }
+
+/// Longest presigned-URL lifetime accepted, in seconds (7 days, matching S3).
+const MAX_PRESIGNED_EXPIRES: u64 = 604_800;
