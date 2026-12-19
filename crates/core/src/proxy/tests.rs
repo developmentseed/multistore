@@ -1951,3 +1951,462 @@ fn plain_get_with_version_id_authorizes_an_unversioned_read() {
         "expected an unversioned GetObject, got {op:?}"
     );
 }
+
+// ── UploadPartCopy ──────────────────────────────────────────────
+
+/// A backend request captured by [`CapturePartCopyBackend`].
+#[derive(Clone, Debug)]
+struct SentRequest {
+    method: http::Method,
+    url: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// Backend that records the raw request (URL included, which
+/// [`CaptureHeadersBackend`] drops) and answers with a fixed body.
+#[derive(Clone)]
+struct CapturePartCopyBackend {
+    sent: Arc<std::sync::Mutex<Option<SentRequest>>>,
+    response_body: &'static str,
+}
+
+impl CapturePartCopyBackend {
+    fn new(response_body: &'static str) -> Self {
+        Self {
+            sent: Arc::new(std::sync::Mutex::new(None)),
+            response_body,
+        }
+    }
+}
+
+impl ProxyBackend for CapturePartCopyBackend {
+    type ResponseBody = ();
+    type Body = ();
+
+    async fn forward(
+        &self,
+        _request: ForwardRequest,
+        _body: (),
+    ) -> Result<ForwardResponse<()>, ProxyError> {
+        unimplemented!()
+    }
+
+    fn create_paginated_store(
+        &self,
+        _config: &BucketConfig,
+    ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
+        unimplemented!()
+    }
+
+    fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
+        crate::backend::build_signer(config)
+    }
+
+    async fn send_raw(
+        &self,
+        method: http::Method,
+        url: String,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<RawResponse, ProxyError> {
+        *self.sent.lock().unwrap() = Some(SentRequest {
+            method,
+            url,
+            headers,
+            body,
+        });
+        Ok(RawResponse {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(self.response_body.as_bytes()),
+        })
+    }
+}
+
+const COPY_PART_RESULT: &str = "<CopyPartResult><ETag>\"etag-1\"</ETag>\
+     <LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyPartResult>";
+
+fn response_text(action: HandlerAction) -> (u16, String) {
+    match action {
+        HandlerAction::Response(resp) => {
+            let body = match resp.body {
+                ProxyResponseBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+                ProxyResponseBody::Empty => String::new(),
+            };
+            (resp.status, body)
+        }
+        other => panic!(
+            "expected Response, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
+
+/// End-to-end same-store `UploadPartCopy`: the backend receives a re-signed,
+/// empty-body `PUT` to the destination part (`?partNumber=&uploadId=`) with
+/// the copy-source mapped into backend space and the range forwarded and
+/// signed. The `CopyPartResult` passes through unchanged.
+#[test]
+fn upload_part_copy_end_to_end_sends_resigned_backend_part_put() {
+    run(async {
+        let backend = CapturePartCopyBackend::new(COPY_PART_RESULT);
+        let sent = backend.sent.clone();
+        let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            "/src-bucket/big%20file.parquet".parse().unwrap(),
+        );
+        headers.insert(
+            "x-amz-copy-source-range",
+            "bytes=8388608-16777215".parse().unwrap(),
+        );
+        headers.insert("x-amz-copy-source-if-match", "\"abc\"".parse().unwrap());
+        // Object-level headers belong on CreateMultipartUpload, not on a part.
+        headers.insert("x-amz-metadata-directive", "REPLACE".parse().unwrap());
+        headers.insert("x-amz-meta-team", "platform".parse().unwrap());
+
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/big file.parquet",
+                Some("partNumber=2&uploadId=up%2Fload-1"),
+                &headers,
+                None,
+            )
+            .await;
+        let (status, body) = response_text(action);
+        assert_eq!(status, 200);
+        assert_eq!(body, COPY_PART_RESULT, "CopyPartResult passes through");
+
+        let sent = sent.lock().unwrap().clone().expect("backend was called");
+        assert_eq!(sent.method, Method::PUT);
+        assert!(sent.body.is_empty(), "a part copy has no request body");
+        let url = url::Url::parse(&sent.url).unwrap();
+        assert_eq!(url.path(), "/backend-bucket/big%20file.parquet");
+        let query: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            query,
+            vec![
+                ("partNumber".to_string(), "2".to_string()),
+                ("uploadId".to_string(), "up/load-1".to_string()),
+            ]
+        );
+
+        let h = &sent.headers;
+        assert_eq!(
+            h.get("x-amz-copy-source").unwrap(),
+            "/backend-bucket/big%20file.parquet"
+        );
+        assert_eq!(
+            h.get("x-amz-copy-source-range").unwrap(),
+            "bytes=8388608-16777215"
+        );
+        assert_eq!(h.get("x-amz-copy-source-if-match").unwrap(), "\"abc\"");
+        assert!(h.get("x-amz-metadata-directive").is_none());
+        assert!(h.get("x-amz-meta-team").is_none());
+        assert_eq!(
+            h.get("x-amz-content-sha256").unwrap(),
+            hash_payload(&[]).as_str()
+        );
+        let auth = h.get("authorization").unwrap().to_str().unwrap();
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=")
+                && auth.contains("x-amz-copy-source")
+                && auth.contains("x-amz-copy-source-range")
+                && auth.contains("x-amz-copy-source-if-match"),
+            "part-copy headers must be signed: {auth}"
+        );
+    });
+}
+
+/// Without `x-amz-copy-source-range` the whole source is copied into the
+/// part, and no range header is invented.
+#[test]
+fn upload_part_copy_without_range_copies_the_whole_source() {
+    run(async {
+        let backend = CapturePartCopyBackend::new(COPY_PART_RESULT);
+        let sent = backend.sent.clone();
+        let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            "/src-bucket/obj.bin?versionId=v3".parse().unwrap(),
+        );
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/obj.bin",
+                Some("uploadId=u1&partNumber=1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action).0, 200);
+
+        let sent = sent.lock().unwrap().clone().expect("backend was called");
+        assert!(sent.headers.get("x-amz-copy-source-range").is_none());
+        assert_eq!(
+            sent.headers.get("x-amz-copy-source").unwrap(),
+            "/backend-bucket/obj.bin?versionId=v3"
+        );
+        assert!(
+            sent.url.ends_with("?partNumber=1&uploadId=u1"),
+            "{}",
+            sent.url
+        );
+    });
+}
+
+/// S3 can answer a copy with `200 OK` and an `<Error>` body. The proxy keeps
+/// that response intact so the client's SDK sees the error (botocore and the
+/// other SDKs check for it on UploadPartCopy, as on CopyObject).
+#[test]
+fn upload_part_copy_passes_an_error_embedded_in_200_through() {
+    run(async {
+        const EMBEDDED: &str =
+            "<Error><Code>InternalError</Code><Message>try again</Message></Error>";
+        let gw = ProxyGateway::new(
+            CapturePartCopyBackend::new(EMBEDDED),
+            MockRegistry,
+            MockCreds,
+            None,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/src-bucket/obj.bin".parse().unwrap());
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/obj.bin",
+                Some("partNumber=1&uploadId=u1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action), (200, EMBEDDED.to_string()));
+    });
+}
+
+/// A part copy is authorized like `CopyObject`: the destination as a part
+/// write (`UploadPart`) and the source as a read, each on its own key.
+#[test]
+fn upload_part_copy_authorizes_destination_part_write_and_source_read() {
+    run(async {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gw = ProxyGateway::new(
+            CapturePartCopyBackend::new(COPY_PART_RESULT),
+            RecordingRegistry {
+                seen: seen.clone(),
+                versions: Arc::new(std::sync::Mutex::new(Vec::new())),
+                deny: None,
+                deny_versioned_reads: false,
+            },
+            MockCreds,
+            None,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            "/src-bucket/secret/obj.bin".parse().unwrap(),
+        );
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/public/obj.bin",
+                Some("partNumber=1&uploadId=u1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action).0, 200);
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![
+                (
+                    "dst-bucket".to_string(),
+                    Action::UploadPart,
+                    "public/obj.bin".to_string()
+                ),
+                (
+                    "src-bucket".to_string(),
+                    Action::GetObject,
+                    "secret/obj.bin".to_string()
+                ),
+            ]
+        );
+    });
+}
+
+/// Holding the multipart upload is not enough: a caller who may not read the
+/// source cannot copy it into a part. Denied before the backend is contacted.
+#[test]
+fn upload_part_copy_denied_when_the_caller_cannot_read_the_source() {
+    run(async {
+        let backend = CapturePartCopyBackend::new(COPY_PART_RESULT);
+        let sent = backend.sent.clone();
+        let gw = ProxyGateway::new(
+            backend,
+            RecordingRegistry {
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                versions: Arc::new(std::sync::Mutex::new(Vec::new())),
+                deny: Some(Action::GetObject),
+                deny_versioned_reads: false,
+            },
+            MockCreds,
+            None,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/src-bucket/obj.bin".parse().unwrap());
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/obj.bin",
+                Some("partNumber=1&uploadId=u1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action).0, 403);
+        assert!(
+            sent.lock().unwrap().is_none(),
+            "an unauthorized source read must never reach the backend"
+        );
+    });
+}
+
+/// A versioned part-copy source is authorized as a versioned read, so a
+/// policy that denies `GetObjectVersion` blocks it.
+#[test]
+fn upload_part_copy_versioned_source_is_authorized_as_a_versioned_read() {
+    run(async {
+        let backend = CapturePartCopyBackend::new(COPY_PART_RESULT);
+        let sent = backend.sent.clone();
+        let gw = ProxyGateway::new(
+            backend,
+            RecordingRegistry {
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                versions: Arc::new(std::sync::Mutex::new(Vec::new())),
+                deny: None,
+                deny_versioned_reads: true,
+            },
+            MockCreds,
+            None,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            "/src-bucket/obj.bin?versionId=old".parse().unwrap(),
+        );
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/obj.bin",
+                Some("partNumber=1&uploadId=u1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action).0, 403);
+        assert!(sent.lock().unwrap().is_none());
+    });
+}
+
+/// A caller without `UploadPart` on the destination is denied before the
+/// source is resolved.
+#[test]
+fn upload_part_copy_denied_without_upload_part_on_the_destination() {
+    run(async {
+        let backend = CapturePartCopyBackend::new(COPY_PART_RESULT);
+        let sent = backend.sent.clone();
+        let gw = ProxyGateway::new(
+            backend,
+            RecordingRegistry {
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                versions: Arc::new(std::sync::Mutex::new(Vec::new())),
+                deny: Some(Action::UploadPart),
+                deny_versioned_reads: false,
+            },
+            MockCreds,
+            None,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/src-bucket/obj.bin".parse().unwrap());
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/obj.bin",
+                Some("partNumber=1&uploadId=u1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action).0, 403);
+        assert!(sent.lock().unwrap().is_none());
+    });
+}
+
+/// A part copy across backends cannot be a native S3 copy, so it stays `501`
+/// like `CopyObject`, and the backend is never contacted.
+#[test]
+fn cross_store_upload_part_copy_is_rejected_501() {
+    run(async {
+        let backend = CapturePartCopyBackend::new(COPY_PART_RESULT);
+        let sent = backend.sent.clone();
+        let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/azure-src/obj.bin".parse().unwrap());
+        let action = gw
+            .resolve_request(
+                Method::PUT,
+                "/dst-bucket/obj.bin",
+                Some("partNumber=1&uploadId=u1"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(response_text(action).0, 501);
+        assert!(sent.lock().unwrap().is_none());
+    });
+}
+
+#[test]
+fn part_copy_forwards_only_part_level_headers() {
+    for name in [
+        "x-amz-copy-source-range",
+        "x-amz-copy-source-if-match",
+        "x-amz-copy-source-if-none-match",
+        "x-amz-copy-source-if-modified-since",
+        "x-amz-copy-source-if-unmodified-since",
+        "x-amz-server-side-encryption-customer-algorithm",
+        "x-amz-server-side-encryption-customer-key",
+        "x-amz-server-side-encryption-customer-key-md5",
+    ] {
+        assert!(
+            is_part_copy_forward_header(name),
+            "{name} must be forwarded"
+        );
+    }
+    for name in [
+        "x-amz-metadata-directive",
+        "x-amz-meta-team",
+        "x-amz-tagging",
+        "content-type",
+        "authorization",
+        "x-amz-copy-source",
+        "x-amz-server-side-encryption",
+        "x-amz-storage-class",
+    ] {
+        assert!(
+            !is_part_copy_forward_header(name),
+            "{name} must not be forwarded"
+        );
+    }
+    // The range is part-copy only; CopyObject does not take one.
+    assert!(!is_copy_forward_header("x-amz-copy-source-range"));
+}

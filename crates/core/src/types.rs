@@ -422,7 +422,8 @@ pub enum S3Operation {
         /// current version.
         ///
         /// Set only where the backend read is genuinely version-scoped — today
-        /// that is the source half of a [`CopyObject`](Self::CopyObject), whose
+        /// that is the source half of a [`CopyObject`](Self::CopyObject) or
+        /// [`UploadPartCopy`](Self::UploadPartCopy), whose
         /// `x-amz-copy-source` may carry `?versionId=`. A plain `GET` leaves
         /// this `None` even when the client sends `?versionId=`, because the
         /// proxy does not address versions on the read path and serves the
@@ -513,6 +514,36 @@ pub enum S3Operation {
         /// Optional source `versionId` from `x-amz-copy-source`.
         src_version: Option<String>,
     },
+    /// Server-side multipart part copy (`UploadPartCopy`): a
+    /// `PUT /{bucket}/{key}?partNumber=N&uploadId=ID` carrying
+    /// `x-amz-copy-source`, with an optional `x-amz-copy-source-range`.
+    ///
+    /// Copies a byte range of an existing object into one part of an
+    /// in-progress multipart upload. Standard clients (AWS CLI, boto3's managed
+    /// `copy()`, object_store, rclone) use it for any copy above their
+    /// multipart threshold — 8 MB by default — not only above the 5 GB
+    /// single-request `CopyObject` limit.
+    ///
+    /// Authorized like [`CopyObject`](Self::CopyObject): the destination as an
+    /// [`UploadPart`](Action::UploadPart) on the main pipeline, the source as a
+    /// read when the copy is dispatched. The range header is forwarded at
+    /// dispatch and is not carried here.
+    UploadPartCopy {
+        /// Destination virtual bucket.
+        bucket: String,
+        /// Destination key (the multipart upload's key).
+        key: String,
+        /// Backend-issued multipart upload identifier.
+        upload_id: String,
+        /// 1-based part number.
+        part_number: u32,
+        /// Source virtual bucket, from `x-amz-copy-source`.
+        src_bucket: String,
+        /// Source key (percent-decoded, client-visible), from `x-amz-copy-source`.
+        src_key: String,
+        /// Optional source `versionId` from `x-amz-copy-source`.
+        src_version: Option<String>,
+    },
     /// Batch delete (`POST /{bucket}?delete`). The keys to delete live in the
     /// request body, so this operation carries only the bucket — the body is
     /// parsed and each key authorized individually once it arrives.
@@ -543,7 +574,8 @@ impl S3Operation {
             S3Operation::HeadObject { .. } => http::Method::HEAD,
             S3Operation::PutObject { .. }
             | S3Operation::UploadPart { .. }
-            | S3Operation::CopyObject { .. } => http::Method::PUT,
+            | S3Operation::CopyObject { .. }
+            | S3Operation::UploadPartCopy { .. } => http::Method::PUT,
             S3Operation::DeleteObject { .. } | S3Operation::AbortMultipartUpload { .. } => {
                 http::Method::DELETE
             }
@@ -569,7 +601,12 @@ impl S3Operation {
             S3Operation::PutObject { .. } | S3Operation::CopyObject { .. } => Action::PutObject,
             S3Operation::ListBucket { .. } => Action::ListBucket,
             S3Operation::CreateMultipartUpload { .. } => Action::CreateMultipartUpload,
-            S3Operation::UploadPart { .. } => Action::UploadPart,
+            // A part copy's destination is a part write, so it needs the same
+            // grant as a plain UploadPart; the source read is authorized at
+            // dispatch, as for CopyObject.
+            S3Operation::UploadPart { .. } | S3Operation::UploadPartCopy { .. } => {
+                Action::UploadPart
+            }
             S3Operation::CompleteMultipartUpload { .. } => Action::CompleteMultipartUpload,
             S3Operation::AbortMultipartUpload { .. } => Action::AbortMultipartUpload,
             S3Operation::DeleteObject { .. } => Action::DeleteObject,
@@ -593,6 +630,7 @@ impl S3Operation {
             | S3Operation::AbortMultipartUpload { bucket, .. }
             | S3Operation::DeleteObject { bucket, .. }
             | S3Operation::CopyObject { bucket, .. }
+            | S3Operation::UploadPartCopy { bucket, .. }
             | S3Operation::DeleteObjects { bucket } => Some(bucket),
             S3Operation::ListBuckets => None,
         }
@@ -609,6 +647,7 @@ impl S3Operation {
             | S3Operation::CompleteMultipartUpload { key, .. }
             | S3Operation::AbortMultipartUpload { key, .. }
             | S3Operation::CopyObject { key, .. }
+            | S3Operation::UploadPartCopy { key, .. }
             | S3Operation::DeleteObject { key, .. } => key,
             S3Operation::ListBucket { .. }
             | S3Operation::ListBuckets
