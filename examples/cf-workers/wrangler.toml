@@ -17,6 +17,8 @@ VIRTUAL_HOST_DOMAIN = "s3.local"
 allowed_roles = []
 anonymous_access = true
 backend_type = "s3"
+# Serve ranged reads from the edge chunk cache.
+cacheable = true
 name = "public-data"
 
 [vars.PROXY_CONFIG.buckets.backend_options]

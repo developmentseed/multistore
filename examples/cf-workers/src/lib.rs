@@ -25,10 +25,11 @@ mod rate_limit;
 
 pub use bandwidth::BandwidthMeter;
 
+use multistore::chunk_cache::ChunkCacheConfig;
 use multistore::proxy::ProxyGateway;
 use multistore::router::Router;
 use multistore_cf_workers::{
-    collect_js_body, GatewayResponseExt, RequestParts, WorkerBackend, WorkerSubscriber,
+    collect_js_body, ChunkCache, GatewayResponseExt, RequestParts, WorkerBackend, WorkerSubscriber,
 };
 use multistore_oidc_provider::backend_auth::MaybeOidcAuth;
 use multistore_oidc_provider::jwt::JwtSigner;
@@ -53,7 +54,7 @@ use worker::*;
 /// - `PROXY_CONFIG` environment variable for configuration
 /// - `VIRTUAL_HOST_DOMAIN` environment variable (optional)
 #[event(fetch)]
-async fn fetch(req: web_sys::Request, env: Env, _ctx: Context) -> Result<web_sys::Response> {
+async fn fetch(req: web_sys::Request, env: Env, ctx: Context) -> Result<web_sys::Response> {
     // Initialize panic hook for better error messages
     console_error_panic_hook::set_once();
 
@@ -78,8 +79,14 @@ async fn fetch(req: web_sys::Request, env: Env, _ctx: Context) -> Result<web_sys
     }
     router = router.with_sts("/.sts", sts_creds, jwks_cache, token_key.clone());
 
+    // Ranged reads of buckets marked `cacheable` are served from the edge in
+    // aligned chunks; cache writes run in `waitUntil`.
+    let backend = WorkerBackend::default().with_chunk_cache(
+        ChunkCache::new(ChunkCacheConfig::default()).with_context(std::sync::Arc::new(ctx)),
+    );
+
     // Build the gateway with the router.
-    let mut gateway = ProxyGateway::new(WorkerBackend, config.clone(), config, virtual_host_domain)
+    let mut gateway = ProxyGateway::new(backend, config.clone(), config, virtual_host_domain)
         .with_middleware(oidc_auth)
         .with_router(router);
 

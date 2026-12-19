@@ -61,6 +61,7 @@ fn bucket_config(with_creds: bool) -> BucketConfig {
         backend_type: multistore::types::BackendType::S3,
         backend_prefix: None,
         anonymous_access: !with_creds,
+        cacheable: false,
         allowed_roles: vec![],
         backend_options,
     }

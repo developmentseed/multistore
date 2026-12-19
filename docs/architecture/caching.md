@@ -9,6 +9,7 @@ Multistore mints and fetches several kinds of short-lived data on the hot path �
 | Credential cache | `multistore-oidc-provider` | Short-lived backend/cloud credentials, keyed by credential identity | Outbound auth |
 | JWKS cache | `multistore-sts` | Identity providers' public verification keys | Inbound auth |
 | Config provider cache | example code (`CachedProvider`) | Bucket/role/credential config lookups | Configuration |
+| Object chunk cache | `multistore` (`chunk_cache`) + `multistore-cf-workers` (`ChunkCache`) | Aligned chunks of object bytes, for ranged reads | Data |
 
 These are independent layers — they protect different upstreams. This page focuses on the **credential cache**, since it is the most performance-sensitive and the most subtle to deploy correctly across runtimes. See [Caching Providers](/configuration/providers/cached) for config-lookup caching and [Backend Auth](/auth/backend-auth) for where credentials come from.
 
@@ -50,6 +51,40 @@ An earlier revision of this cache took a per-key `futures::lock::Mutex` on both 
 Native runtimes benefit from the same design — a renewal no longer stalls every concurrent caller for the duration of an STS round-trip.
 
 Because the cache calls *your* fetch closure on a miss, you can layer additional cache tiers (e.g. the Cloudflare Cache API) *inside* the closure without the cache ever depending on a runtime — see [Layering an external tier](#layering-an-external-tier).
+
+## Object chunk cache
+
+Cloud-native readers (Parquet, COG, PMTiles, Zarr) open an object with a mostly serial chain of small ranged `GET`s: a footer or header, then metadata, then a few row groups or tiles. Each pays a full round trip to the backend, so the proxy's per-request latency compounds. The chunk cache answers those reads from the edge.
+
+It is opt-in at two levels:
+
+- **Per bucket**: `BucketConfig::cacheable`. The gateway then sets `ForwardRequest::cache_key` (`{bucket}/{key}`, no credentials or caller) on `GetObject` forwards. Enable it only for content every authorized reader may see. Authorization runs on every request, hit or miss; the cache replaces only the backend fetch.
+- **Per runtime**: on Cloudflare Workers, `WorkerBackend::default().with_chunk_cache(ChunkCache::new(ChunkCacheConfig::default()).with_context(ctx))`. Pass the request's `Context` so cache writes run in `waitUntil` after the response.
+
+### How a read is served
+
+The object is split into fixed, aligned chunks (1 MiB by default). A client range is served from the chunks it overlaps, each stored in the Cache API as a plain `200`, since the Cache API won't store a `206`. Missing chunks are fetched from the backend, with contiguous misses merged into one ranged request, and the client gets a `206` with the exact bytes it asked for.
+
+An *object manifest* (size, `ETag`, the backend's object headers) is cached per object for `manifest_ttl_secs` (5 minutes by default). It resolves suffix ranges (`bytes=-8`, the first read of a Parquet file) without a round trip. Its `ETag` is part of every chunk key, and chunks are fetched with `If-Match`, so an overwritten object is never served as a mix of two versions. A failed precondition sends the read to the backend, whose response replaces the manifest. An overwrite becomes visible within one manifest TTL.
+
+| Request | Served by |
+|---------|-----------|
+| Single range ≤ `max_range` (8 MiB), manifest cached | Chunks (`HIT` / `PARTIAL` / `MISS`) |
+| Bounded range, no manifest yet | Backend fetch of the aligned chunks, which also records the manifest (`MISS`) |
+| Suffix or open range, no manifest yet | Backend, as before; its response records the manifest (`BYPASS`) |
+| No `Range`, multi-range, `If-*` headers, ranges over `max_range`, objects with a `Content-Encoding` | Backend, as before (`BYPASS`) |
+
+Each cacheable read reports how it was served in the `x-multistore-cache` response header (`HIT`, `PARTIAL`, `MISS`, `BYPASS`), which an integrator can log as an analytics dimension.
+
+### Sizing
+
+The defaults target small, scattered reads rather than whole files. A cold 8-byte footer read costs one 1 MiB backend range, and a single request touches at most nine chunks (nine cache lookups, a few backend ranges, under 10 MiB of memory). Bulk reads over `max_range` stream from the backend uncached, so a large object never lands whole in the cache. `chunk_size` is part of every chunk key, so changing it starts a fresh set of entries rather than misreading old ones.
+
+### Limits
+
+- The Cache API is **per data center**. A chunk cached in one location isn't visible in another. Footer and metadata chunks are reread on every file open, so they warm quickly everywhere.
+- There is no request collapsing. A burst of cold reads of one chunk fetches it once per request.
+- `HEAD` and LIST are not cached.
 
 ## Runtime caveats
 

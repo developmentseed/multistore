@@ -390,6 +390,7 @@ mod tests {
             backend_type: crate::types::BackendType::S3,
             backend_prefix: backend_prefix.map(|s| s.to_string()),
             anonymous_access: false,
+            cacheable: false,
             allowed_roles: vec![],
             backend_options: Default::default(),
         }

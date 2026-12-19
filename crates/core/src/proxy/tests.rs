@@ -116,6 +116,8 @@ fn test_bucket_config(name: &str) -> BucketConfig {
         backend_type,
         backend_prefix: None,
         anonymous_access: true,
+        // A bucket named `cached-*` opts into the chunk cache.
+        cacheable: name.starts_with("cached"),
         allowed_roles: vec![],
         backend_options,
     }
@@ -153,6 +155,42 @@ fn get_forward_preserves_range_header() {
             other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
         }
     });
+}
+
+fn forward_cache_key(method: Method, path: &str, query: Option<&str>) -> Option<String> {
+    run(async {
+        let action = gateway()
+            .resolve_request(method, path, query, &HeaderMap::new(), None)
+            .await;
+        match action {
+            HandlerAction::Forward(fwd) => fwd.cache_key,
+            other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
+        }
+    })
+}
+
+#[test]
+fn get_on_cacheable_bucket_carries_content_identity() {
+    assert_eq!(
+        forward_cache_key(Method::GET, "/cached-bucket/dir/key.parquet", None).as_deref(),
+        Some("cached-bucket/dir/key.parquet")
+    );
+}
+
+#[test]
+fn only_cacheable_object_gets_carry_a_cache_key() {
+    assert_eq!(
+        forward_cache_key(Method::GET, "/test-bucket/key.txt", None),
+        None
+    );
+    assert_eq!(
+        forward_cache_key(Method::HEAD, "/cached-bucket/key.txt", None),
+        None
+    );
+    assert_eq!(
+        forward_cache_key(Method::PUT, "/cached-bucket/key.txt", None),
+        None
+    );
 }
 
 #[test]
