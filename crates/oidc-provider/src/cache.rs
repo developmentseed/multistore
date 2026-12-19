@@ -87,9 +87,10 @@ const CLAIM_TIMEOUT_SECS: i64 = 30;
 /// let a subject the trust policy would reject be served a credential minted for
 /// one it accepts — succeeding where the token endpoint would have refused.
 pub(crate) fn scoped_key(scope: &str, subject: &str) -> String {
-    // U+001F (unit separator) cannot occur in a role ARN or an OIDC subject, so
-    // the join is unambiguous without escaping either half.
-    format!("{scope}\u{1f}{subject}")
+    // Length-prefixing the scope makes the join unambiguous even when either
+    // half contains the separator (subjects and audiences are free-form config),
+    // including when a scoped key is itself scoped again.
+    format!("{}:{scope}\u{1f}{subject}", scope.len())
 }
 
 /// A cached credential and the renewal claim on it, if any.
@@ -550,5 +551,13 @@ mod tests {
 
         tokio::join!(one, two);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn scoped_key_is_unambiguous_when_parts_contain_the_separator() {
+        // (subject "x", audience "y\u{1f}z") vs (subject "x\u{1f}y", audience "z").
+        let a = scoped_key(&scoped_key("role", "x"), "y\u{1f}z");
+        let b = scoped_key(&scoped_key("role", "x\u{1f}y"), "z");
+        assert_ne!(a, b);
     }
 }
