@@ -694,7 +694,7 @@ where
             request_id = %request_id,
             method = %req.method,
             path = %req.path,
-            query = ?req.query,
+            query = ?req.query.map(auth::redact_query),
             "incoming request"
         );
 
@@ -713,7 +713,15 @@ where
             Ok(op) => op,
             Err(err) => return self.error_result(err, req.path, &request_id, req.source_ip),
         };
-        tracing::debug!(operation = ?operation, "parsed S3 operation");
+        match &operation {
+            // raw_query may carry a presigned URL's signature and session token.
+            S3Operation::ListBucket { bucket, raw_query } => tracing::debug!(
+                bucket,
+                raw_query = ?raw_query.as_deref().map(auth::redact_query),
+                "parsed S3 operation: ListBucket"
+            ),
+            _ => tracing::debug!(operation = ?operation, "parsed S3 operation"),
+        }
 
         // Resolve identity — use the original client-facing path and query for
         // signature verification when provided (e.g. path-mapping rewrites).
