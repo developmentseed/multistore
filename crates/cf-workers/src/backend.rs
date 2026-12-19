@@ -109,6 +109,9 @@ impl ProxyBackend for WorkerBackend {
                         // distinction is the whole diagnostic: a body-side
                         // failure rejects here, whereas a connection-side one
                         // leaves the pipe healthy and fails only at the fetch.
+                        // The declared length is logged alongside so a length
+                        // mismatch (which errors the FixedLengthStream) can be
+                        // told apart from the inbound stream breaking.
                         // Observability only — backpressure and streaming are
                         // unchanged.
                         let pipe = stream.pipe_to(&transform.writable());
@@ -117,6 +120,7 @@ impl ProxyBackend for WorkerBackend {
                             if let Err(e) = wasm_bindgen_futures::JsFuture::from(pipe).await {
                                 tracing::warn!(
                                     request_id = %pipe_request_id,
+                                    declared_len = len,
                                     error = ?e,
                                     "streamed PUT body pipe failed"
                                 );
