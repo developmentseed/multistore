@@ -896,30 +896,31 @@ fn now_stamps() -> (String, String) {
     )
 }
 
-#[test]
-fn presigned_url_resolves_identity() {
+/// Resolve a long-lived-credential presigned GET with the given signing time
+/// and expiry window.
+fn resolve_presigned_at(
+    date_stamp: &str,
+    amz_date: &str,
+    expires: u64,
+) -> Result<crate::types::ResolvedIdentity, ProxyError> {
     run(async {
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let (date_stamp, amz_date) = now_stamps();
         let config = MockConfig::with_credential(secret);
-
         let mut headers = HeaderMap::new();
         headers.insert("host", "s3.example.com".parse().unwrap());
-
         let query = sign_presigned(
             &http::Method::GET,
             "/test-bucket/key.txt",
             "s3.example.com",
             "AKIAIOSFODNN7EXAMPLE",
             secret,
-            &date_stamp,
-            &amz_date,
+            date_stamp,
+            amz_date,
             "us-east-1",
-            3600,
+            expires,
             None,
         );
-
-        let identity = resolve_identity(
+        resolve_identity(
             &http::Method::GET,
             "/test-bucket/key.txt",
             &query,
@@ -928,13 +929,24 @@ fn presigned_url_resolves_identity() {
             None,
         )
         .await
-        .unwrap();
+    })
+}
 
-        assert!(matches!(
-            identity,
-            crate::types::ResolvedIdentity::Authenticated(_)
-        ));
-    });
+#[test]
+fn presigned_url_resolves_identity() {
+    let (date_stamp, amz_date) = now_stamps();
+    let identity = resolve_presigned_at(&date_stamp, &amz_date, 3600).unwrap();
+    assert!(matches!(
+        identity,
+        crate::types::ResolvedIdentity::Authenticated(_)
+    ));
+}
+
+#[test]
+fn presigned_expired_is_rejected() {
+    // Signed in the distant past with a 1h window — long expired.
+    let err = resolve_presigned_at("20200101", "20200101T000000Z", 3600).unwrap_err();
+    assert!(matches!(err, ProxyError::ExpiredCredentials));
 }
 
 #[test]
@@ -1038,44 +1050,6 @@ fn presigned_tampered_query_is_rejected() {
 }
 
 #[test]
-fn presigned_expired_is_rejected() {
-    run(async {
-        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let config = MockConfig::with_credential(secret);
-
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "s3.example.com".parse().unwrap());
-
-        // Signed in the distant past with a 1h window — long expired.
-        let query = sign_presigned(
-            &http::Method::GET,
-            "/test-bucket/key.txt",
-            "s3.example.com",
-            "AKIAIOSFODNN7EXAMPLE",
-            secret,
-            "20200101",
-            "20200101T000000Z",
-            "us-east-1",
-            3600,
-            None,
-        );
-
-        let err = resolve_identity(
-            &http::Method::GET,
-            "/test-bucket/key.txt",
-            &query,
-            &headers,
-            &config,
-            None,
-        )
-        .await
-        .unwrap_err();
-
-        assert!(matches!(err, ProxyError::ExpiredCredentials));
-    });
-}
-
-#[test]
 fn presigned_access_key_mismatch_is_rejected() {
     run(async {
         let secret = "TempSecretKey1234567890EXAMPLE000000000000";
@@ -1151,42 +1125,6 @@ fn query_without_sigv4_params_is_anonymous() {
             crate::types::ResolvedIdentity::Anonymous
         ));
     });
-}
-
-/// Resolve a long-lived-credential presigned GET with the given signing time
-/// and expiry window.
-fn resolve_presigned_at(
-    date_stamp: &str,
-    amz_date: &str,
-    expires: u64,
-) -> Result<crate::types::ResolvedIdentity, ProxyError> {
-    run(async {
-        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let config = MockConfig::with_credential(secret);
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "s3.example.com".parse().unwrap());
-        let query = sign_presigned(
-            &http::Method::GET,
-            "/test-bucket/key.txt",
-            "s3.example.com",
-            "AKIAIOSFODNN7EXAMPLE",
-            secret,
-            date_stamp,
-            amz_date,
-            "us-east-1",
-            expires,
-            None,
-        );
-        resolve_identity(
-            &http::Method::GET,
-            "/test-bucket/key.txt",
-            &query,
-            &headers,
-            &config,
-            None,
-        )
-        .await
-    })
 }
 
 #[test]

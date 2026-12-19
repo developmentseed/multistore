@@ -85,7 +85,7 @@ pub fn parse_sigv4_auth(auth_header: &str) -> Result<SigV4Auth, ProxyError> {
 ///
 /// True when it carries `X-Amz-Algorithm=AWS4-HMAC-SHA256`.
 pub fn is_presigned(query: &str) -> bool {
-    query_param(query, "X-Amz-Algorithm").as_deref() == Some("AWS4-HMAC-SHA256")
+    query_param(query, "X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
 }
 
 /// Parse SigV4 material from a presigned URL query string.
@@ -96,7 +96,7 @@ pub fn is_presigned(query: &str) -> bool {
 pub fn parse_sigv4_presigned(query: &str) -> Result<PresignedSig, ProxyError> {
     let require = |key: &str| {
         query_param(query, key)
-            .map(|v| decode(&v))
+            .map(decode)
             .ok_or_else(|| ProxyError::InvalidRequest(format!("missing {key}")))
     };
 
@@ -121,7 +121,7 @@ pub fn parse_sigv4_presigned(query: &str) -> Result<PresignedSig, ProxyError> {
         auth,
         amz_date,
         expires,
-        session_token: query_param(query, "X-Amz-Security-Token").map(|v| decode(&v)),
+        session_token: query_param(query, "X-Amz-Security-Token").map(decode),
     })
 }
 
@@ -177,12 +177,13 @@ pub fn verify_sigv4_presigned(
     check_amz_headers_signed(headers, &presigned.auth)?;
 
     // Canonical query is every param except the signature itself, sorted.
-    let stripped: String = query_string
-        .split('&')
-        .filter(|p| !p.starts_with("X-Amz-Signature="))
-        .collect::<Vec<_>>()
-        .join("&");
-    let canonical_query = canonicalize_query_string(&stripped);
+    let canonical_query = canonicalize_query_string(
+        &query_string
+            .split('&')
+            .filter(|p| !p.starts_with("X-Amz-Signature="))
+            .collect::<Vec<_>>()
+            .join("&"),
+    );
     verify_signed(
         method,
         uri_path,
@@ -370,10 +371,10 @@ fn build_sigv4_auth(
 }
 
 /// Look up a query param by exact key, returning its raw (still-encoded) value.
-fn query_param(query: &str, key: &str) -> Option<String> {
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|p| {
         let (k, v) = p.split_once('=')?;
-        (k == key).then(|| v.to_string())
+        (k == key).then_some(v)
     })
 }
 

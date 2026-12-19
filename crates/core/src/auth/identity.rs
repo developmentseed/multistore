@@ -19,7 +19,10 @@ use http::HeaderMap;
 /// signature verification.
 enum SigMode {
     /// `Authorization` header. Payload hash comes from `x-amz-content-sha256`.
-    Header { payload_hash: String },
+    Header {
+        sig: SigV4Auth,
+        payload_hash: String,
+    },
     /// Presigned query string; verification also enforces its validity window.
     Presigned(PresignedSig),
 }
@@ -39,42 +42,44 @@ pub async fn resolve_identity<C: CredentialRegistry>(
 ) -> Result<ResolvedIdentity, ProxyError> {
     // Parse SigV4 material from the header or, failing that, a presigned query.
     // The tail below (resolve → verify → Authenticated) is mode-agnostic.
-    let (sig, session_token, mode): (SigV4Auth, Option<String>, SigMode) =
-        if let Some(auth_header) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            let sig = parse_sigv4_auth(auth_header)?;
-            // For streaming uploads the payload hash is the UNSIGNED-PAYLOAD or
-            // STREAMING-AWS4-HMAC-SHA256-PAYLOAD sentinel — both are valid
-            // canonical-request inputs per the SigV4 spec.
-            let payload_hash = headers
-                .get("x-amz-content-sha256")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("UNSIGNED-PAYLOAD")
-                .to_string();
-            let token = headers
+    let mode = if let Some(auth_header) = headers.get("authorization").and_then(|v| v.to_str().ok())
+    {
+        // For streaming uploads the payload hash is the UNSIGNED-PAYLOAD or
+        // STREAMING-AWS4-HMAC-SHA256-PAYLOAD sentinel — both are valid
+        // canonical-request inputs per the SigV4 spec.
+        let payload_hash = headers
+            .get("x-amz-content-sha256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("UNSIGNED-PAYLOAD")
+            .to_string();
+        SigMode::Header {
+            sig: parse_sigv4_auth(auth_header)?,
+            payload_hash,
+        }
+    } else if is_presigned(query_string) {
+        SigMode::Presigned(parse_sigv4_presigned(query_string)?)
+    } else {
+        return Ok(ResolvedIdentity::Anonymous);
+    };
+    let (sig, session_token) = match &mode {
+        SigMode::Header { sig, .. } => (
+            sig,
+            headers
                 .get("x-amz-security-token")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            (sig, token, SigMode::Header { payload_hash })
-        } else if is_presigned(query_string) {
-            let presigned = parse_sigv4_presigned(query_string)?;
-            (
-                presigned.auth.clone(),
-                presigned.session_token.clone(),
-                SigMode::Presigned(presigned),
-            )
-        } else {
-            return Ok(ResolvedIdentity::Anonymous);
-        };
+                .and_then(|v| v.to_str().ok()),
+        ),
+        SigMode::Presigned(p) => (&p.auth, p.session_token.as_deref()),
+    };
 
     // Verify against a candidate secret, dispatching on how the request was signed.
     let verify = |secret: &str| -> Result<bool, ProxyError> {
         match &mode {
-            SigMode::Header { payload_hash } => verify_sigv4_signature(
+            SigMode::Header { sig, payload_hash } => verify_sigv4_signature(
                 method,
                 uri_path,
                 query_string,
                 headers,
-                &sig,
+                sig,
                 secret,
                 payload_hash,
             ),
@@ -85,7 +90,7 @@ pub async fn resolve_identity<C: CredentialRegistry>(
     };
 
     // Temporary credentials: resolve the session token to recover credentials.
-    if let Some(session_token) = session_token.as_deref() {
+    if let Some(session_token) = session_token {
         let resolver = credential_resolver.ok_or_else(|| {
             tracing::warn!("session token present but no credential resolver configured");
             ProxyError::AccessDenied
