@@ -1816,10 +1816,9 @@ fn copy_denied_when_the_caller_cannot_write_the_destination() {
     });
 }
 
-/// A versioned copy-source reads bytes that no other operation can reach —
-/// the read path ignores `?versionId=` and serves the current object. The
-/// version must therefore reach the registry on the source authorization,
-/// or a policy that would reject it never sees it.
+/// A versioned copy-source reads a previous version's bytes. The version
+/// must therefore reach the registry on the source authorization, or a
+/// policy that would reject it never sees it.
 #[test]
 fn copy_source_version_reaches_the_source_authorization() {
     run(async {

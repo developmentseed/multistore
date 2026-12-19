@@ -345,6 +345,25 @@ mod tests {
         assert!(authorize(&ResolvedIdentity::Anonymous, &versioned, &bucket("b", true)).is_err());
     }
 
+    /// A versioned `HEAD` reveals a previous version's existence, size and
+    /// ETag, so it is a version-scoped read like a versioned `GET`: neither a
+    /// `head_object` grant nor anonymous access reaches it.
+    #[test]
+    fn versioned_head_requires_get_object_version() {
+        let head = S3Operation::HeadObject {
+            bucket: "b".into(),
+            key: "x.txt".into(),
+            version: Some("v1".into()),
+        };
+        let id = identity_with(AccessScope {
+            bucket: "b".into(),
+            prefixes: vec![],
+            actions: vec![Action::GetObject, Action::HeadObject],
+        });
+        assert!(authorize(&id, &head, &bucket("b", false)).is_err());
+        assert!(authorize(&ResolvedIdentity::Anonymous, &head, &bucket("b", true)).is_err());
+    }
+
     /// The other half of a copy's authorization: the gateway resolves the copy
     /// source through a synthetic `GetObject`, so the source key is prefix-
     /// checked as a read. A caller scoped to `public/` cannot name a source
