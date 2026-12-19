@@ -91,16 +91,6 @@ const SIGNED_AWS_CHUNKED_UNSUPPORTED: &str =
 /// [`ProxyGateway::with_user_agent`] to include your application name.
 pub const DEFAULT_USER_AGENT: &str = concat!("multistore/", env!("CARGO_PKG_VERSION"));
 
-/// Headers forwarded (and signed) when streaming an `aws-chunked` upload:
-/// the de-chunk headers S3 needs to reconstruct the payload, plus the
-/// conditional-write preconditions (`if-match`/`if-none-match`). AWS SDKs and
-/// the CLI send `PutObject` bodies as `aws-chunked` by default, so this — not
-/// the presigned path — is where an SDK client's precondition must be honored.
-/// Unlike the presigned path these headers *are* signed (`sign_s3_request`
-/// signs the whole map), so S3 evaluates them and returns 412 on a mismatch.
-/// `if-match`/`if-none-match` don't apply to `UploadPart`, but clients never
-/// send them there, so sharing this list with the part-streaming caller is a
-/// no-op for parts.
 /// Client headers forwarded on an object read (`GET`/`HEAD`). Forwarded
 /// unsigned on both read paths — the presigned one cannot sign them at all, and
 /// the versioned one deliberately does not (see
@@ -113,6 +103,16 @@ const READ_FORWARD_HEADERS: &[&str] = &[
     "if-unmodified-since",
 ];
 
+/// Headers forwarded (and signed) when streaming an `aws-chunked` upload:
+/// the de-chunk headers S3 needs to reconstruct the payload, plus the
+/// conditional-write preconditions (`if-match`/`if-none-match`). AWS SDKs and
+/// the CLI send `PutObject` bodies as `aws-chunked` by default, so this — not
+/// the presigned path — is where an SDK client's precondition must be honored.
+/// Unlike the presigned path these headers *are* signed (`sign_s3_request`
+/// signs the whole map), so S3 evaluates them and returns 412 on a mismatch.
+/// `if-match`/`if-none-match` don't apply to `UploadPart`, but clients never
+/// send them there, so sharing this list with the part-streaming caller is a
+/// no-op for parts.
 const AWS_CHUNKED_FORWARD_HEADERS: &[&str] = &[
     "content-type",
     "content-encoding",
@@ -957,18 +957,23 @@ where
             identity: ctx.identity.clone(),
         };
 
+        if let S3Operation::GetObject {
+            version: Some(_), ..
+        }
+        | S3Operation::HeadObject {
+            version: Some(_), ..
+        } = operation
+        {
+            return Ok(HandlerAction::Forward(self.build_versioned_read_forward(
+                bucket_config,
+                operation,
+                original_headers,
+                request_id,
+            )?));
+        }
+
         match operation {
-            S3Operation::GetObject { key, version, .. } => {
-                if version.is_some() {
-                    return Ok(HandlerAction::Forward(self.build_versioned_read_forward(
-                        Method::GET,
-                        bucket_config,
-                        operation,
-                        original_headers,
-                        READ_FORWARD_HEADERS,
-                        request_id,
-                    )?));
-                }
+            S3Operation::GetObject { key, .. } => {
                 let fwd = self
                     .build_forward(
                         Method::GET,
@@ -982,17 +987,7 @@ where
                 tracing::debug!(path = fwd.url.path(), "GET via presigned URL");
                 Ok(HandlerAction::Forward(fwd))
             }
-            S3Operation::HeadObject { key, version, .. } => {
-                if version.is_some() {
-                    return Ok(HandlerAction::Forward(self.build_versioned_read_forward(
-                        Method::HEAD,
-                        bucket_config,
-                        operation,
-                        original_headers,
-                        READ_FORWARD_HEADERS,
-                        request_id,
-                    )?));
-                }
+            S3Operation::HeadObject { key, .. } => {
                 let fwd = self
                     .build_forward(
                         Method::HEAD,
@@ -1219,11 +1214,9 @@ where
     /// would otherwise break a signature that covered it.
     fn build_versioned_read_forward(
         &self,
-        method: Method,
         config: &BucketConfig,
         operation: &S3Operation,
         original_headers: &HeaderMap,
-        forward_header_names: &[&'static str],
         request_id: &str,
     ) -> Result<ForwardRequest, ProxyError> {
         // Object versioning is an S3 concept; the other backends model it
@@ -1237,6 +1230,7 @@ where
             )));
         }
 
+        let method = operation.method();
         let url_str = build_backend_url(config, operation)?;
 
         // Sign an otherwise-empty header map: the signer contributes `host`,
@@ -1251,7 +1245,7 @@ where
             hash_payload(&[]).as_str(),
         )?;
 
-        for name in forward_header_names {
+        for name in READ_FORWARD_HEADERS {
             if let Some(v) = original_headers.get(*name) {
                 headers.insert(*name, v.clone());
             }
