@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::time::Duration;
 
 use http::HeaderMap;
 
@@ -38,7 +39,32 @@ pub struct CompletedRequest<'a> {
     /// The number of bytes in the request body, if known.
     pub request_bytes: Option<u64>,
     /// Whether the request was forwarded to a backend via presigned URL.
+    ///
+    /// This says which path the gateway took, not whether a backend saw the
+    /// request; see [`reached_backend`](Self::reached_backend) for that.
     pub was_forwarded: bool,
+    /// Whether a backend answered, with any status, on any path: forwarded,
+    /// listed, multipart, copied or batch-deleted. `false` for a request the
+    /// gateway refused, and for one that got no response (a DNS or connection
+    /// failure, or a timeout).
+    pub reached_backend: bool,
+    /// Time from sending the first backend request to the response of the last
+    /// one. `None` when no backend answered. For a call whose response the
+    /// gateway buffers (all but the forwarded path), it includes reading the
+    /// body.
+    pub backend_time: Option<Duration>,
+    /// The headers of the response, before the gateway adds `Server-Timing`.
+    pub response_headers: &'a HeaderMap,
+    /// The S3 error code of an error response, for example `NoSuchKey`: the
+    /// backend's own code when its response is relayed, otherwise the
+    /// gateway's. `None` on success and for a relayed `HEAD`, and when the
+    /// runtime does not report it (see
+    /// [`ForwardResponse::error_code`](crate::backend::ForwardResponse)).
+    pub error_code: Option<&'a str>,
+    /// The keys a `DeleteObjects` request sent to the backend, as the client
+    /// named them. Keys refused by per-key authorization are not among them.
+    /// Empty for every other operation.
+    pub deleted_keys: &'a [String],
     /// The IP address of the client, used for anonymous user identification.
     pub source_ip: Option<IpAddr>,
 }
@@ -369,6 +395,11 @@ mod tests {
                 response_bytes: None,
                 request_bytes: None,
                 was_forwarded: false,
+                reached_backend: false,
+                backend_time: None,
+                response_headers: &HeaderMap::new(),
+                error_code: None,
+                deleted_keys: &[],
                 source_ip: None,
             };
             middleware.after_dispatch(&completed).await;

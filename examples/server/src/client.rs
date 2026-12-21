@@ -86,6 +86,8 @@ impl ProxyBackend for ServerBackend {
             headers,
             body: backend_resp,
             content_length,
+            // The body streams through unread, so its error code is not reported.
+            error_code: None,
         })
     }
 

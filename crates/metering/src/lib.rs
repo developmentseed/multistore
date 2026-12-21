@@ -399,6 +399,11 @@ mod tests {
                 response_bytes: Some(1024),
                 request_bytes: None,
                 was_forwarded: true,
+                reached_backend: true,
+                backend_time: None,
+                response_headers: &http::HeaderMap::new(),
+                error_code: None,
+                deleted_keys: &[],
                 source_ip: None,
             };
             Middleware::after_dispatch(&middleware, &completed).await;
@@ -423,6 +428,11 @@ mod tests {
                 response_bytes: None,
                 request_bytes: Some(512),
                 was_forwarded: false,
+                reached_backend: true,
+                backend_time: None,
+                response_headers: &http::HeaderMap::new(),
+                error_code: None,
+                deleted_keys: &[],
                 source_ip: None,
             };
             Middleware::after_dispatch(&middleware, &completed).await;
@@ -446,6 +456,11 @@ mod tests {
                 response_bytes: None,
                 request_bytes: None,
                 was_forwarded: false,
+                reached_backend: true,
+                backend_time: None,
+                response_headers: &http::HeaderMap::new(),
+                error_code: None,
+                deleted_keys: &[],
                 source_ip: None,
             };
             Middleware::after_dispatch(&middleware, &completed).await;

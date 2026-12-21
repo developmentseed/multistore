@@ -73,6 +73,9 @@ async fn forward(
         headers,
         content_length,
         body: response.into_body(), // your runtime's streaming body type
+        // The core never reads `body`. To report S3 error codes to middleware,
+        // read a small prefix of an error body and pass it to `error_code_from_xml`.
+        error_code: None,
     })
 }
 ```

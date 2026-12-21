@@ -9,9 +9,12 @@ use crate::fetch_connector::FetchConnector;
 use crate::headers::WsHeaders;
 use crate::response::headermap_from_js;
 use bytes::Bytes;
+use futures::StreamExt;
 use http::HeaderMap;
 use multistore::backend::ForwardResponse;
-use multistore::backend::{build_signer, create_builder, ProxyBackend, RawResponse, StoreBuilder};
+use multistore::backend::{
+    build_signer, create_builder, error_code_from_xml, ProxyBackend, RawResponse, StoreBuilder,
+};
 use multistore::error::ProxyError;
 use multistore::route_handler::ForwardRequest;
 use multistore::types::BucketConfig;
@@ -60,6 +63,29 @@ fn new_fixed_length_stream(
     }
 }
 
+/// Most of an error body to read for its code. S3's are under 1 KiB; the bound
+/// is for a backend that answers an error with something large.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// The S3 error code in `response`'s body, read from a clone so the body still
+/// streams to the client. `None` if the body has no code or can't be read.
+async fn error_code(response: &web_sys::Response) -> Option<String> {
+    let mut chunks = worker::ByteStream::from(response.clone().ok()?.body()?);
+    let mut body = Vec::new();
+    // Stop at the code rather than the end of the body, so a backend that
+    // stalls after it does not hold up the response.
+    while body.len() < MAX_ERROR_BODY {
+        let Some(Ok(chunk)) = chunks.next().await else {
+            break;
+        };
+        body.extend_from_slice(&chunk);
+        if let Some(code) = error_code_from_xml(&body) {
+            return Some(code);
+        }
+    }
+    None
+}
+
 impl ProxyBackend for WorkerBackend {
     type ResponseBody = web_sys::Response;
     type Body = JsBody;
@@ -70,6 +96,7 @@ impl ProxyBackend for WorkerBackend {
         body: JsBody,
     ) -> Result<ForwardResponse<Self::ResponseBody>, ProxyError> {
         let js_body = body;
+        let is_head = request.method == http::Method::HEAD;
 
         // Build web_sys::RequestInit.
         let init = web_sys::RequestInit::new();
@@ -143,11 +170,18 @@ impl ProxyBackend for WorkerBackend {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
 
+        let error_code = if status >= 400 && !is_head {
+            error_code(&backend_ws).await
+        } else {
+            None
+        };
+
         Ok(ForwardResponse {
             status,
             headers,
             body: backend_ws,
             content_length,
+            error_code,
         })
     }
 

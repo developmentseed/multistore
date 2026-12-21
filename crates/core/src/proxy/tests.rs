@@ -788,6 +788,7 @@ impl ProxyBackend for ForwardMockBackend {
             headers: HeaderMap::new(),
             body: (),
             content_length: Some(0),
+            error_code: None,
         })
     }
 
@@ -1950,4 +1951,365 @@ fn plain_get_with_version_id_authorizes_an_unversioned_read() {
         matches!(op, S3Operation::GetObject { version: None, .. }),
         "expected an unversioned GetObject, got {op:?}"
     );
+}
+
+// -- What `after_dispatch` learns about the backend ------------------------
+
+/// The backend facts of a `CompletedRequest`, owned so a test can keep them.
+#[derive(Clone, Debug, PartialEq)]
+struct Facts {
+    reached: bool,
+    timed: bool,
+    status: u16,
+    operation: Option<&'static str>,
+    error_code: Option<String>,
+    deleted_keys: Vec<String>,
+    etag: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct FactsRecorder(Arc<std::sync::Mutex<Vec<Facts>>>);
+
+impl Middleware for FactsRecorder {
+    async fn handle<'a>(
+        &'a self,
+        ctx: DispatchContext<'a>,
+        next: Next<'a>,
+    ) -> Result<HandlerAction, ProxyError> {
+        next.run(ctx).await
+    }
+
+    fn after_dispatch(
+        &self,
+        c: &CompletedRequest<'_>,
+    ) -> impl std::future::Future<Output = ()> + crate::maybe_send::MaybeSend + '_ {
+        self.0.lock().unwrap().push(Facts {
+            reached: c.reached_backend,
+            timed: c.backend_time.is_some(),
+            status: c.status,
+            operation: c.operation.map(|op| match op {
+                S3Operation::GetObject { .. } => "GetObject",
+                S3Operation::ListBucket { .. } => "ListBucket",
+                S3Operation::CopyObject { .. } => "CopyObject",
+                S3Operation::DeleteObjects { .. } => "DeleteObjects",
+                S3Operation::CreateMultipartUpload { .. } => "CreateMultipartUpload",
+                _ => "other",
+            }),
+            error_code: c.error_code.map(str::to_string),
+            deleted_keys: c.deleted_keys.to_vec(),
+            etag: c
+                .response_headers
+                .get("etag")
+                .map(|v| v.to_str().unwrap().to_string()),
+        });
+        async {}
+    }
+}
+
+/// How the mock backend answers every request.
+#[derive(Clone, Copy)]
+enum Answer {
+    Ok,
+    /// S3 answers 403 `AccessDenied`.
+    Denied,
+    /// No response at all: a DNS or connection failure.
+    Unreachable,
+}
+
+#[derive(Clone)]
+struct FactsBackend(Answer);
+
+const DENIED_XML: &str = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>";
+
+#[async_trait::async_trait]
+impl PaginatedListStore for FactsBackend {
+    async fn list_paginated(
+        &self,
+        _prefix: Option<&str>,
+        _opts: PaginatedListOptions,
+    ) -> object_store::Result<object_store::list::PaginatedListResult> {
+        use object_store::client::{HttpError, HttpErrorKind};
+        match self.0 {
+            Answer::Ok => Ok(object_store::list::PaginatedListResult {
+                result: object_store::ListResult {
+                    common_prefixes: vec![],
+                    objects: vec![],
+                    extensions: Default::default(),
+                },
+                page_token: None,
+            }),
+            Answer::Denied => Err(object_store::Error::PermissionDenied {
+                path: String::new(),
+                source: "403".into(),
+            }),
+            Answer::Unreachable => Err(object_store::Error::Generic {
+                store: "S3",
+                source: Box::new(HttpError::new(
+                    HttpErrorKind::Connect,
+                    std::io::Error::other("dns"),
+                )),
+            }),
+        }
+    }
+}
+
+impl ProxyBackend for FactsBackend {
+    type ResponseBody = ();
+    type Body = ();
+
+    async fn forward(
+        &self,
+        _request: ForwardRequest,
+        _body: (),
+    ) -> Result<ForwardResponse<()>, ProxyError> {
+        let mut headers = HeaderMap::new();
+        headers.insert("etag", "\"e\"".parse().unwrap());
+        match self.0 {
+            Answer::Ok => Ok(ForwardResponse {
+                status: 200,
+                headers,
+                body: (),
+                content_length: Some(3),
+                error_code: None,
+            }),
+            Answer::Denied => Ok(ForwardResponse {
+                status: 403,
+                headers,
+                body: (),
+                content_length: None,
+                error_code: Some("AccessDenied".into()),
+            }),
+            Answer::Unreachable => Err(ProxyError::BackendError("dns".into())),
+        }
+    }
+
+    fn create_paginated_store(
+        &self,
+        _config: &BucketConfig,
+    ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
+        Ok(Box::new(self.clone()))
+    }
+
+    fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
+        crate::backend::build_signer(config)
+    }
+
+    async fn send_raw(
+        &self,
+        _method: http::Method,
+        _url: String,
+        _headers: HeaderMap,
+        _body: Bytes,
+    ) -> Result<RawResponse, ProxyError> {
+        let (status, body) = match self.0 {
+            Answer::Ok => (200, "<DeleteResult></DeleteResult>"),
+            Answer::Denied => (403, DENIED_XML),
+            Answer::Unreachable => return Err(ProxyError::BackendError("dns".into())),
+        };
+        Ok(RawResponse {
+            status,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(body.as_bytes()),
+        })
+    }
+}
+
+/// `MockRegistry`, with every key allowed so a batch delete reaches the backend
+/// for all but `denied`.
+#[derive(Clone)]
+struct FactsRegistry;
+
+impl BucketRegistry for FactsRegistry {
+    async fn get_bucket(
+        &self,
+        name: &str,
+        identity: &ResolvedIdentity,
+        operation: &S3Operation,
+    ) -> Result<ResolvedBucket, ProxyError> {
+        MockRegistry.get_bucket(name, identity, operation).await
+    }
+
+    async fn list_buckets(
+        &self,
+        _identity: &ResolvedIdentity,
+    ) -> Result<Vec<BucketEntry>, ProxyError> {
+        Ok(vec![])
+    }
+
+    async fn authorize_key(
+        &self,
+        _name: &str,
+        _identity: &ResolvedIdentity,
+        _action: Action,
+        key: &str,
+    ) -> bool {
+        key != "denied"
+    }
+}
+
+/// Send one request through a gateway whose backend gives `answer`.
+fn facts(
+    answer: Answer,
+    method: Method,
+    path: &str,
+    query: Option<&str>,
+    copy_source: Option<&str>,
+    body: &'static str,
+) -> Facts {
+    let recorder = FactsRecorder::default();
+    let gw = ProxyGateway::new(FactsBackend(answer), FactsRegistry, MockCreds, None)
+        .with_middleware(recorder.clone());
+    let mut headers = HeaderMap::new();
+    if let Some(source) = copy_source {
+        headers.insert("x-amz-copy-source", source.parse().unwrap());
+    }
+    let req = RequestInfo::new(&method, path, query, &headers, None);
+    run(gw.handle_request(&req, (), |_| async move {
+        Ok::<_, String>(Bytes::from_static(body.as_bytes()))
+    }));
+    let seen = recorder.0.lock().unwrap();
+    assert_eq!(seen.len(), 1, "after_dispatch runs once");
+    seen[0].clone()
+}
+
+const DELETE_BODY: &str = "<Delete><Object><Key>a</Key></Object>\
+    <Object><Key>denied</Key></Object><Object><Key>b</Key></Object></Delete>";
+
+/// One request of each way the gateway talks to a backend: forwarded, listed
+/// through object_store, buffered and signed, batch-deleted, and copied.
+#[allow(clippy::type_complexity)]
+fn each_operation() -> [(
+    &'static str,
+    Method,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    &'static str,
+); 5] {
+    [
+        ("GetObject", Method::GET, "/bkt/k", None, None, ""),
+        (
+            "ListBucket",
+            Method::GET,
+            "/bkt",
+            Some("list-type=2"),
+            None,
+            "",
+        ),
+        (
+            "CreateMultipartUpload",
+            Method::POST,
+            "/bkt/k",
+            Some("uploads"),
+            None,
+            "",
+        ),
+        (
+            "CopyObject",
+            Method::PUT,
+            "/bkt/k",
+            None,
+            Some("/src/k"),
+            "",
+        ),
+        (
+            "DeleteObjects",
+            Method::POST,
+            "/bkt",
+            Some("delete"),
+            None,
+            DELETE_BODY,
+        ),
+    ]
+}
+
+#[test]
+fn a_backend_answer_counts_as_reached_for_every_operation() {
+    for (name, method, path, query, source, body) in each_operation() {
+        for answer in [Answer::Ok, Answer::Denied] {
+            let f = facts(answer, method.clone(), path, query, source, body);
+            assert!(f.reached, "{name}: {f:?}");
+            assert!(f.timed, "{name}: {f:?}");
+            assert_eq!(f.operation, Some(name), "{f:?}");
+            match answer {
+                Answer::Ok => assert_eq!((f.status, f.error_code), (200, None), "{name}"),
+                _ => assert!(f.status >= 400 && f.error_code.is_some(), "{name}: {f:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn no_backend_answer_is_not_reached() {
+    for (name, method, path, query, source, body) in each_operation() {
+        let f = facts(Answer::Unreachable, method, path, query, source, body);
+        assert!(!f.reached, "{name}: {f:?}");
+        assert!(!f.timed, "{name}: {f:?}");
+        assert_eq!(
+            f.error_code.as_deref(),
+            Some("ServiceUnavailable"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_relayed_error_reports_the_backends_own_code() {
+    let get = facts(Answer::Denied, Method::GET, "/bkt/k", None, None, "");
+    assert_eq!(get.error_code.as_deref(), Some("AccessDenied"));
+    let copy = facts(
+        Answer::Denied,
+        Method::PUT,
+        "/bkt/k",
+        None,
+        Some("/s/k"),
+        "",
+    );
+    assert_eq!(copy.error_code.as_deref(), Some("AccessDenied"));
+}
+
+#[test]
+fn a_refused_request_never_reaches_the_backend() {
+    // Cross-store copies and unsupported encryption are refused by the gateway.
+    let f = facts(
+        Answer::Ok,
+        Method::PUT,
+        "/bkt/k",
+        None,
+        Some("/azure-b/k"),
+        "",
+    );
+    assert_eq!((f.reached, f.status), (false, 501), "{f:?}");
+    let all_denied = "<Delete><Object><Key>denied</Key></Object></Delete>";
+    let f = facts(
+        Answer::Ok,
+        Method::POST,
+        "/bkt",
+        Some("delete"),
+        None,
+        all_denied,
+    );
+    assert_eq!((f.reached, f.status), (false, 200), "{f:?}");
+    assert!(f.deleted_keys.is_empty());
+}
+
+#[test]
+fn a_batch_delete_reports_the_keys_it_sent() {
+    for answer in [Answer::Ok, Answer::Denied] {
+        let f = facts(
+            answer,
+            Method::POST,
+            "/bkt",
+            Some("delete"),
+            None,
+            DELETE_BODY,
+        );
+        assert_eq!(f.deleted_keys, ["a", "b"]);
+    }
+}
+
+#[test]
+fn response_headers_are_visible_after_dispatch() {
+    let f = facts(Answer::Ok, Method::GET, "/bkt/k", None, None, "");
+    assert_eq!(f.etag.as_deref(), Some("\"e\""));
 }
