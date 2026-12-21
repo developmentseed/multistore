@@ -27,8 +27,7 @@ resolver = "2"
 version = "0.8.0" # x-release-please-version
 edition = "2021"
 license = "MIT"
-# Floor set by the dependency tree (worker 0.9 for the cf-workers crates; crc-fast via
-# object_store needs 1.89 elsewhere).
+# worker 0.9 requires 1.91.
 rust-version = "1.91"
 
 # Opted into per crate with `[lints] workspace = true`.
