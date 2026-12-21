@@ -359,13 +359,8 @@ pub enum S3Operation {
         /// The object version this read will actually return, or `None` for the
         /// current version.
         ///
-        /// Set only where the backend read is genuinely version-scoped — today
-        /// that is the source half of a [`CopyObject`](Self::CopyObject), whose
-        /// `x-amz-copy-source` may carry `?versionId=`. A plain `GET` leaves
-        /// this `None` even when the client sends `?versionId=`, because the
-        /// proxy does not address versions on the read path and serves the
-        /// current object regardless; authorizing such a request as versioned
-        /// would describe a read that never happens.
+        /// Set by a `GET` carrying `?versionId=`, and by the source half of a
+        /// [`CopyObject`](Self::CopyObject) whose `x-amz-copy-source` does.
         ///
         /// A `Some(_)` here changes the authorization action to
         /// [`Action::GetObjectVersion`], so the shared policy
@@ -475,8 +470,11 @@ impl S3Operation {
             S3Operation::GetObject { version: None, .. } => Action::GetObject,
             S3Operation::GetObject {
                 version: Some(_), ..
+            }
+            | S3Operation::HeadObject {
+                version: Some(_), ..
             } => Action::GetObjectVersion,
-            S3Operation::HeadObject { .. } => Action::HeadObject,
+            S3Operation::HeadObject { version: None, .. } => Action::HeadObject,
             // A copy's destination is a write; the source read is authorized
             // separately at dispatch (see `execute_copy`).
             S3Operation::PutObject { .. } | S3Operation::CopyObject { .. } => Action::PutObject,

@@ -364,4 +364,39 @@ mod tests {
         assert!(authorize(&id, &read("public/src.txt"), &bucket("b", false)).is_ok());
         assert!(authorize(&id, &read("private/src.txt"), &bucket("b", false)).is_err());
     }
+
+    fn versioned_head(key: &str) -> S3Operation {
+        S3Operation::HeadObject {
+            bucket: "b".into(),
+            key: key.into(),
+            version: Some("v1".into()),
+        }
+    }
+
+    /// `HEAD ?versionId=` discloses a previous version's existence, ETag and
+    /// user metadata, so it is gated exactly like the versioned `GET`:
+    /// neither anonymous read access nor a `head_object` grant reaches it.
+    #[test]
+    fn versioned_head_requires_the_version_grant() {
+        assert!(authorize(
+            &ResolvedIdentity::Anonymous,
+            &versioned_head("public/x.txt"),
+            &bucket("b", true)
+        )
+        .is_err());
+
+        let with = |action| {
+            identity_with(AccessScope {
+                bucket: "b".into(),
+                prefixes: vec!["public/".into()],
+                actions: vec![action],
+            })
+        };
+        let b = bucket("b", false);
+        let head_only = with(Action::HeadObject);
+        assert!(authorize(&head_only, &versioned_head("public/x.txt"), &b).is_err());
+        let version = with(Action::GetObjectVersion);
+        assert!(authorize(&version, &versioned_head("public/x.txt"), &b).is_ok());
+        assert!(authorize(&version, &versioned_head("private/x.txt"), &b).is_err());
+    }
 }
