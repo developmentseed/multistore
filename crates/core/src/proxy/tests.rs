@@ -2121,3 +2121,39 @@ fn versioned_get_is_authorized_against_its_version() {
         }
     });
 }
+
+/// A versioned `HEAD` reaches the registry as `GetObjectVersion`, so a
+/// policy that withholds that action refuses it — `head_object` alone must
+/// not expose a previous version's metadata.
+#[test]
+fn versioned_head_is_authorized_as_get_object_version() {
+    run(async {
+        let gw = ProxyGateway::new(
+            MockBackend,
+            RecordingRegistry {
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                versions: Arc::new(std::sync::Mutex::new(Vec::new())),
+                deny: Some(Action::GetObjectVersion),
+                deny_versioned_reads: false,
+            },
+            MockCreds,
+            None,
+        );
+        let action = gw
+            .resolve_request(
+                Method::HEAD,
+                "/test-bucket/obj.txt",
+                Some("versionId=v42"),
+                &HeaderMap::new(),
+                None,
+            )
+            .await;
+        match action {
+            HandlerAction::Response(resp) => assert_eq!(resp.status, 403),
+            other => panic!(
+                "expected 403 Response, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    });
+}
