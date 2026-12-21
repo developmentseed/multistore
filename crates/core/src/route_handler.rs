@@ -68,7 +68,7 @@ impl ForwardRequest {
     /// Whether the runtime must skip any shared/CDN cache when executing this
     /// forward (e.g. set Cloudflare's `RequestCache::NoStore` on the subrequest).
     ///
-    /// Two request shapes are unsafe against a full-object `GET` cache:
+    /// Three request shapes are unsafe against a full-object `GET` cache:
     ///
     /// * **`HEAD`** — a CDN that only caches `GET` (e.g. Cloudflare) may rewrite
     ///   an outbound `HEAD` on a cacheable-looking URL (a key with a static-asset
@@ -77,11 +77,19 @@ impl ForwardRequest {
     ///   fails SigV4 and the store returns `403 SignatureDoesNotMatch`.
     /// * **`Range`** — a partial (`206`) response must never be written to or
     ///   served from the full-object cache entry.
+    /// * **`versionId=null`** — unlike a real version ID, the `null` version is
+    ///   overwritten in place on unversioned or versioning-suspended buckets,
+    ///   and a versioned read's URL is stable, so a cached copy would go stale.
     ///
     /// Plain full-object `GET` is intentionally left cacheable so the edge can
     /// serve public objects.
     pub fn should_bypass_cache(&self) -> bool {
-        self.method == Method::HEAD || self.headers.contains_key(http::header::RANGE)
+        self.method == Method::HEAD
+            || self.headers.contains_key(http::header::RANGE)
+            || self
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "versionId" && v == "null")
     }
 }
 
@@ -463,6 +471,19 @@ mod tests {
         // Full-object GET stays cacheable; writes don't match.
         assert!(!forward(Method::GET, None).should_bypass_cache());
         assert!(!forward(Method::PUT, None).should_bypass_cache());
+    }
+
+    /// The `null` version is overwritten in place on unversioned/suspended
+    /// buckets, so unlike a real version ID it must not be edge-cached.
+    #[test]
+    fn null_version_bypasses_cache() {
+        let versioned = |id: &str| {
+            let mut fwd = forward(Method::GET, None);
+            fwd.url.set_query(Some(&format!("versionId={id}")));
+            fwd.should_bypass_cache()
+        };
+        assert!(versioned("null"));
+        assert!(!versioned("v42"));
     }
 
     #[test]

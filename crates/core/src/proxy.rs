@@ -55,7 +55,7 @@ use crate::api::response::{BucketList, ErrorResponse, ListAllMyBucketsResult};
 use crate::auth;
 use crate::auth::TemporaryCredentialResolver;
 use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET};
-use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
+use crate::backend::request_signer::{hash_payload, S3RequestSigner, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
 use crate::backend::ProxyBackend;
 use crate::error::ProxyError;
@@ -67,9 +67,10 @@ use crate::route_handler::{ProxyResponseBody, RequestInfo};
 use crate::router::Router;
 use crate::types::{Action, BucketConfig, ResolvedIdentity, S3Operation};
 use bytes::Bytes;
-use http::{HeaderMap, Method};
+use http::{HeaderMap, HeaderValue, Method};
 use object_store::list::PaginatedListOptions;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 use uuid::Uuid;
@@ -918,15 +919,19 @@ where
 
         match operation {
             S3Operation::GetObject { key, version, .. } => {
-                if version.is_some() {
-                    return Ok(HandlerAction::Forward(self.build_versioned_read_forward(
-                        Method::GET,
-                        bucket_config,
-                        operation,
-                        original_headers,
-                        READ_FORWARD_HEADERS,
-                        request_id,
-                    )?));
+                if let Some(version) = version {
+                    let fwd = self
+                        .build_versioned_read_forward(
+                            Method::GET,
+                            bucket_config,
+                            key,
+                            version,
+                            original_headers,
+                            READ_FORWARD_HEADERS,
+                            request_id,
+                        )
+                        .await?;
+                    return Ok(HandlerAction::Forward(fwd));
                 }
                 let fwd = self
                     .build_forward(
@@ -942,15 +947,19 @@ where
                 Ok(HandlerAction::Forward(fwd))
             }
             S3Operation::HeadObject { key, version, .. } => {
-                if version.is_some() {
-                    return Ok(HandlerAction::Forward(self.build_versioned_read_forward(
-                        Method::HEAD,
-                        bucket_config,
-                        operation,
-                        original_headers,
-                        READ_FORWARD_HEADERS,
-                        request_id,
-                    )?));
+                if let Some(version) = version {
+                    let fwd = self
+                        .build_versioned_read_forward(
+                            Method::HEAD,
+                            bucket_config,
+                            key,
+                            version,
+                            original_headers,
+                            READ_FORWARD_HEADERS,
+                            request_id,
+                        )
+                        .await?;
+                    return Ok(HandlerAction::Forward(fwd));
                 }
                 let fwd = self
                     .build_forward(
@@ -1171,16 +1180,18 @@ where
     /// puts `versionId` in the URL before signing, and the runtime still
     /// streams the response body exactly as it does for a presigned forward.
     ///
-    /// The client's read headers are attached *after* signing, so they travel
+    /// The client's read headers are left out of the signature, so they travel
     /// unsigned — matching the presigned path. That is deliberate: SigV4 only
     /// requires `host` and `x-amz-*` to be signed, and a runtime that
     /// normalizes a forwarded `Range` or conditional header (Cloudflare may)
     /// would otherwise break a signature that covered it.
-    fn build_versioned_read_forward(
+    #[allow(clippy::too_many_arguments)]
+    async fn build_versioned_read_forward(
         &self,
         method: Method,
         config: &BucketConfig,
-        operation: &S3Operation,
+        key: &str,
+        version: &str,
         original_headers: &HeaderMap,
         forward_header_names: &[&'static str],
         request_id: &str,
@@ -1196,36 +1207,57 @@ where
             )));
         }
 
-        let url_str = build_backend_url(config, operation)?;
+        // Presign an ordinary read first and keep only what it resolved: the
+        // target URL, and the signing inputs found in its query. object_store
+        // thereby stays the single authority on endpoint defaults, addressing
+        // style, key prefixing and option aliases, so a versioned read cannot
+        // address a different object than a plain one.
+        let mut fwd = self
+            .build_forward(
+                method,
+                config,
+                key,
+                original_headers,
+                forward_header_names,
+                request_id,
+            )
+            .await?;
+        let presigned: HashMap<String, String> = fwd.url.query_pairs().into_owned().collect();
+        fwd.url
+            .query_pairs_mut()
+            .clear()
+            .append_pair("versionId", version);
 
-        // Sign an otherwise-empty header map: the signer contributes `host`,
-        // `x-amz-date`, `x-amz-content-sha256` and `authorization`, and nothing
-        // else ends up in `SignedHeaders`.
-        let mut headers = HeaderMap::new();
-        sign_s3_request(
-            &method,
-            &url_str,
-            &mut headers,
-            config,
-            hash_payload(&[]).as_str(),
-        )?;
-
-        for name in forward_header_names {
-            if let Some(v) = original_headers.get(*name) {
-                headers.insert(*name, v.clone());
+        // No credential in the query means an unsigned (public) backend.
+        if let Some(credential) = presigned.get("X-Amz-Credential") {
+            // `{access_key}/{date}/{region}/s3/aws4_request`
+            let mut scope = credential.split('/');
+            let (Some(access_key), Some(region), Some(secret_key)) = (
+                scope.next(),
+                scope.nth(1),
+                config.option("secret_access_key"),
+            ) else {
+                return Err(ProxyError::Internal(
+                    "cannot re-sign versioned read: incomplete signing inputs".into(),
+                ));
+            };
+            let signer = S3RequestSigner::new(
+                access_key.to_string(),
+                secret_key.to_string(),
+                region.to_string(),
+                presigned.get("X-Amz-Security-Token").cloned(),
+            );
+            // Sign separately from the client's read headers so those stay out
+            // of `SignedHeaders`.
+            let mut signed = HeaderMap::new();
+            if presigned.contains_key("x-amz-request-payer") {
+                signed.insert("x-amz-request-payer", HeaderValue::from_static("requester"));
             }
+            signer.sign_request(&fwd.method, &fwd.url, &mut signed, &hash_payload(&[]))?;
+            fwd.headers.extend(signed);
         }
-        headers.insert(http::header::USER_AGENT, self.user_agent.parse().unwrap());
-
-        let url = url::Url::parse(&url_str)
-            .map_err(|e| ProxyError::Internal(format!("invalid backend URL: {e}")))?;
-        tracing::debug!(path = url.path(), "versioned read via backend re-sign");
-        Ok(ForwardRequest {
-            method,
-            url,
-            headers,
-            request_id: request_id.to_string(),
-        })
+        tracing::debug!(path = fwd.url.path(), "versioned read via backend re-sign");
+        Ok(fwd)
     }
 
     /// Handle a body-bearing PUT (PutObject/UploadPart) whose body is
@@ -3982,5 +4014,90 @@ mod tests {
                 ),
             }
         });
+    }
+
+    /// Build ordinary and versioned GET forwards for the same bucket config.
+    fn plain_and_versioned(config: &BucketConfig) -> (ForwardRequest, ForwardRequest) {
+        run(async {
+            let gw = gateway();
+            let headers = HeaderMap::new();
+            let plain = gw
+                .build_forward(Method::GET, config, "obj.txt", &headers, &[], "r")
+                .await
+                .unwrap();
+            let versioned = gw
+                .build_versioned_read_forward(
+                    Method::GET,
+                    config,
+                    "obj.txt",
+                    "v 4&2",
+                    &headers,
+                    &[],
+                    "r",
+                )
+                .await
+                .unwrap();
+            (plain, versioned)
+        })
+    }
+
+    /// A versioned read must address the same backend object as an ordinary
+    /// read of the same key, whatever the bucket's endpoint, addressing style
+    /// or prefix.
+    #[test]
+    fn versioned_read_targets_the_same_object_as_a_plain_read() {
+        let base = test_bucket_config("test-bucket");
+        let mut cases = vec![base.clone()];
+        for prefix in ["", "/", "data", "data/", "/data"] {
+            let mut c = base.clone();
+            c.backend_prefix = Some(prefix.into());
+            cases.push(c);
+        }
+        let mut no_endpoint = base.clone();
+        no_endpoint.backend_options.remove("endpoint");
+        cases.push(no_endpoint);
+        let mut virtual_hosted = base.clone();
+        virtual_hosted
+            .backend_options
+            .insert("virtual_hosted_style_request".into(), "true".into());
+        virtual_hosted.backend_options.insert(
+            "endpoint".into(),
+            "https://backend-bucket.s3.us-east-1.amazonaws.com".into(),
+        );
+        cases.push(virtual_hosted);
+        let mut anonymous = base.clone();
+        anonymous.backend_options.remove("access_key_id");
+        anonymous.backend_options.remove("secret_access_key");
+        cases.push(anonymous);
+
+        for config in cases {
+            let (plain, versioned) = plain_and_versioned(&config);
+            assert_eq!(versioned.url.origin(), plain.url.origin(), "{config:?}");
+            assert_eq!(versioned.url.path(), plain.url.path(), "{config:?}");
+            let query: Vec<_> = versioned.url.query_pairs().into_owned().collect();
+            assert_eq!(query, [("versionId".to_string(), "v 4&2".to_string())]);
+        }
+    }
+
+    /// Signing options resolved by object_store (including key aliases) apply
+    /// to a versioned read too, as signed headers.
+    #[test]
+    fn versioned_read_honors_token_payer_and_region_options() {
+        let mut config = test_bucket_config("test-bucket");
+        config.backend_options.remove("region");
+        for (k, v) in [
+            ("aws_region", "eu-west-1"),
+            ("session_token", "tok/en+="),
+            ("request_payer", "true"),
+        ] {
+            config.backend_options.insert(k.into(), v.into());
+        }
+        let (_, fwd) = plain_and_versioned(&config);
+        assert_eq!(fwd.headers["x-amz-security-token"], "tok/en+=");
+        assert_eq!(fwd.headers["x-amz-request-payer"], "requester");
+        let auth = fwd.headers["authorization"].to_str().unwrap();
+        assert!(auth.contains("/eu-west-1/s3/aws4_request"), "{auth}");
+        assert!(auth.contains("x-amz-request-payer"), "{auth}");
+        assert!(auth.contains("x-amz-security-token"), "{auth}");
     }
 }
