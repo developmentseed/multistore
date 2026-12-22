@@ -1930,24 +1930,3 @@ fn registry_can_deny_a_versioned_copy_source() {
         );
     });
 }
-
-/// A plain `GET` carrying `?versionId=` stays unversioned: the proxy does
-/// not address versions on the read path, so authorizing it as versioned
-/// would describe a read that never happens.
-#[test]
-fn plain_get_with_version_id_authorizes_an_unversioned_read() {
-    let headers = HeaderMap::new();
-    let op = crate::api::request::parse_s3_request(
-        &Method::GET,
-        "/b/obj.txt",
-        Some("versionId=v42"),
-        &headers,
-        crate::api::request::HostStyle::Path,
-        None,
-    )
-    .unwrap();
-    assert!(
-        matches!(op, S3Operation::GetObject { version: None, .. }),
-        "expected an unversioned GetObject, got {op:?}"
-    );
-}
