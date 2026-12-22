@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Central error type for the proxy, mapping each variant to an S3-compatible HTTP response.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ProxyError {
     /// The requested virtual bucket does not exist in the registry.
     #[error("bucket not found: {0}")]
@@ -74,6 +74,17 @@ pub enum ProxyError {
     #[error("backend authentication failed: {0}")]
     BackendAuthError(String),
 
+    /// The proxy could not reach the backend cloud's identity broker, or could
+    /// not read its reply: a transport failure or timeout. It maps to `503` like
+    /// [`BackendError`](Self::BackendError), but stays distinct from it so a
+    /// runtime can tell a credential exchange that failed from a store that
+    /// failed. A broker that answers with a rejection is a
+    /// [`BackendAuthError`](Self::BackendAuthError) instead, so this one is
+    /// retryable. Carries the error's text, which is logged and never sent to
+    /// the client.
+    #[error("credential broker unavailable: {0}")]
+    CredentialBrokerUnavailable(String),
+
     /// A conditional request header (e.g. `If-Match`) was not satisfied.
     #[error("precondition failed")]
     PreconditionFailed,
@@ -107,7 +118,7 @@ impl ProxyError {
             Self::ExpiredCredentials => "ExpiredToken",
             Self::InvalidOidcToken(_) => "InvalidIdentityToken",
             Self::RoleNotFound(_) => "AccessDenied",
-            Self::BackendError(_) => "ServiceUnavailable",
+            Self::BackendError(_) | Self::CredentialBrokerUnavailable(_) => "ServiceUnavailable",
             Self::BackendAuthError(_) => "BackendAuthenticationFailed",
             Self::PreconditionFailed => "PreconditionFailed",
             Self::NotModified => "NotModified",
@@ -130,7 +141,7 @@ impl ProxyError {
             Self::RoleNotFound(_) => 403,
             Self::PreconditionFailed => 412,
             Self::NotModified => 304,
-            Self::BackendError(_) => 503,
+            Self::BackendError(_) | Self::CredentialBrokerUnavailable(_) => 503,
             Self::BackendAuthError(_) => 502,
             Self::ConfigError(_) | Self::Internal(_) => 500,
         }
@@ -144,7 +155,9 @@ impl ProxyError {
     /// key, etc.).
     pub fn safe_message(&self) -> String {
         match self {
-            Self::BackendError(_) => "Service unavailable".to_string(),
+            Self::BackendError(_) | Self::CredentialBrokerUnavailable(_) => {
+                "Service unavailable".to_string()
+            }
             Self::ConfigError(_) | Self::Internal(_) => "Internal server error".to_string(),
             // Safe to surface: holds only the provider error code (e.g.
             // `InvalidIdentityToken`), never the raw provider message.

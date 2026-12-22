@@ -103,14 +103,16 @@ fn parse_sts_token_response(json: &str) -> Result<String, OidcProviderError> {
     let parsed: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| OidcProviderError::ExchangeError(format!("invalid GCP STS response: {e}")))?;
 
+    // An OAuth error document is GCP STS rejecting the exchange, like an AWS
+    // STS error: not an unreadable reply.
     if let Some(err) = parsed.get("error") {
-        let desc = parsed
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        return Err(OidcProviderError::ExchangeError(format!(
-            "GCP STS error: {err} — {desc}"
-        )));
+        return Err(OidcProviderError::StsError {
+            code: err.as_str().unwrap_or("unknown_error").to_string(),
+            message: parsed["error_description"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+        });
     }
 
     parsed["access_token"]
@@ -128,6 +130,18 @@ fn parse_generate_access_token_response(
     let parsed: serde_json::Value = serde_json::from_str(json).map_err(|e| {
         OidcProviderError::ExchangeError(format!("invalid generateAccessToken response: {e}"))
     })?;
+
+    // A Google API error document (`{"error": {"status", "message"}}`) is IAM
+    // refusing to impersonate the service account.
+    if let Some(err) = parsed.get("error") {
+        return Err(OidcProviderError::StsError {
+            code: err["status"].as_str().unwrap_or("UNKNOWN").to_string(),
+            message: err["message"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+        });
+    }
 
     let access_token = parsed["accessToken"]
         .as_str()
@@ -165,7 +179,26 @@ mod tests {
     fn parse_sts_error() {
         let json = r#"{"error": "invalid_grant", "error_description": "bad token"}"#;
         let err = parse_sts_token_response(json).unwrap_err();
-        assert!(err.to_string().contains("GCP STS error"));
+        // A rejection, like AWS STS's: a 502, not a retryable broker outage.
+        assert!(
+            matches!(&err, OidcProviderError::StsError { code, .. } if code == "invalid_grant"),
+            "{err}"
+        );
+        let proxy_err: multistore::error::ProxyError = err.into();
+        assert_eq!(proxy_err.status_code(), 502);
+    }
+
+    #[test]
+    fn parse_generate_access_token_error() {
+        let json = r#"{"error": {"code": 403, "message": "Permission 'iam.serviceAccounts.getAccessToken' denied", "status": "PERMISSION_DENIED"}}"#;
+        let err = parse_generate_access_token_response(json).unwrap_err();
+        // A rejection, like AWS STS's: a 502, not a retryable broker outage.
+        assert!(
+            matches!(&err, OidcProviderError::StsError { code, .. } if code == "PERMISSION_DENIED"),
+            "{err}"
+        );
+        let proxy_err: multistore::error::ProxyError = err.into();
+        assert_eq!(proxy_err.status_code(), 502);
     }
 
     #[test]
