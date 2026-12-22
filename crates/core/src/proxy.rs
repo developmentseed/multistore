@@ -54,7 +54,9 @@ use crate::api::request::{self, HostStyle};
 use crate::api::response::{BucketList, ErrorResponse, ListAllMyBucketsResult};
 use crate::auth;
 use crate::auth::TemporaryCredentialResolver;
-use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET};
+use crate::backend::multipart::{
+    apply_backend_prefix, build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET,
+};
 use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
 use crate::backend::ProxyBackend;
@@ -1908,22 +1910,6 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-}
-
-/// Map a client-visible key into the backend key space by prepending
-/// `backend_prefix`.
-fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
-    match &config.backend_prefix {
-        Some(prefix) => {
-            let p = prefix.trim_end_matches('/');
-            if p.is_empty() {
-                key.to_string()
-            } else {
-                format!("{p}/{key}")
-            }
-        }
-        None => key.to_string(),
-    }
 }
 
 /// Strip `backend_prefix` from a backend key to recover the client-visible key.

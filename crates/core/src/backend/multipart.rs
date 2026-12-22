@@ -30,9 +30,26 @@ pub(crate) const S3_PATH_ENCODE_SET: &percent_encoding::AsciiSet =
         .remove(b'~')
         .remove(b'/');
 
+/// Map a client-visible key into the backend key space by prepending
+/// `backend_prefix`.
+pub(crate) fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
+    match &config.backend_prefix {
+        Some(prefix) => {
+            let p = prefix.trim_end_matches('/');
+            if p.is_empty() {
+                key.to_string()
+            } else {
+                format!("{p}/{key}")
+            }
+        }
+        None => key.to_string(),
+    }
+}
+
 /// Build the backend URL for an S3 operation.
 ///
-/// Used for multipart operations that go through raw signed HTTP.
+/// Used by every request that goes through raw signed HTTP rather than a
+/// presigned URL: multipart, batch delete, copy and version-scoped reads.
 pub fn build_backend_url(
     config: &BucketConfig,
     operation: &S3Operation,
@@ -66,12 +83,7 @@ pub fn build_backend_url(
     // normalizes to a different — possibly cross-bucket — target.
     crate::api::request::validate_key(operation.key())?;
 
-    let mut key = String::new();
-    if let Some(prefix) = &config.backend_prefix {
-        key.push_str(prefix.trim_end_matches('/'));
-        key.push('/');
-    }
-    key.push_str(operation.key());
+    let key = apply_backend_prefix(config, operation.key());
     let key = percent_encoding::utf8_percent_encode(&key, S3_PATH_ENCODE_SET).to_string();
 
     let mut url = if bucket_is_empty {
@@ -211,6 +223,27 @@ mod tests {
             "https://s3.eu-west-2.amazonaws.com/my-backend-bucket/obj.txt?versionId=v42"
         );
         assert!(Url::parse(&url).is_ok());
+    }
+
+    /// An empty (or `/`) `backend_prefix` means "no prefix", as it does on the
+    /// presigned path — not a leading empty segment (`bucket//key`), which
+    /// would address a different object than an unversioned read of the key.
+    #[test]
+    fn empty_backend_prefix_adds_no_segment() {
+        let mut config = test_bucket_config();
+        config.backend_prefix = Some("/".into());
+        let op = S3Operation::GetObject {
+            bucket: "test".into(),
+            key: "obj.txt".into(),
+            version: Some("v42".into()),
+        };
+
+        let url = build_backend_url(&config, &op).unwrap();
+
+        assert!(
+            url.ends_with("/my-backend-bucket/obj.txt?versionId=v42"),
+            "{url}"
+        );
     }
 
     #[test]
