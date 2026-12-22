@@ -3,9 +3,8 @@ main = "build/worker/shim.mjs"
 name = "multistore"
 
 [build]
-# worker-build ^0.7 to match worker 0.7.x in Cargo.toml.
-# worker-build 0.8+ requires worker 0.8+ (a separate upgrade).
-command = "cargo install worker-build --version '^0.7' && worker-build --release"
+# worker-build ^0.9 to match worker 0.9.x in Cargo.toml.
+command = "cargo install worker-build --version '^0.9' && worker-build --release"
 
 [vars]
 VIRTUAL_HOST_DOMAIN = "s3.local"
@@ -120,6 +119,7 @@ prefixes = []
 max_session_duration_secs = 3600
 name = "Example User"
 role_id = "example-user"
+required_audiences = ["https://api.example.com"]
 subject_conditions = ["*"]
 trusted_oidc_issuers = [
   "https://auth.example.com",
@@ -139,6 +139,7 @@ prefixes = []
 max_session_duration_secs = 3600
 name = "GitHub Actions"
 role_id = "github-actions"
+required_audiences = ["sts.amazonaws.com"]
 subject_conditions = ["repo:developmentseed/multistore:*"]
 trusted_oidc_issuers = [
   "https://token.actions.githubusercontent.com",
@@ -153,6 +154,7 @@ prefixes = []
 max_session_duration_secs = 3600
 name = "Default User Access"
 role_id = "default"
+required_audiences = ["https://data.staging.source.coop"]
 subject_conditions = ["*"]
 trusted_oidc_issuers = [
   "https://auth.staging.source.coop",
@@ -177,6 +179,7 @@ prefixes = []
 max_session_duration_secs = 3600
 name = "GitHub Actions (No Access)"
 role_id = "github-actions-no-access"
+required_audiences = ["sts.amazonaws.com"]
 subject_conditions = ["repo:developmentseed/multistore:*"]
 trusted_oidc_issuers = [
   "https://token.actions.githubusercontent.com",

@@ -10,6 +10,10 @@
 //! 2. The backend's `412 Precondition Failed` is surfaced to the client
 //!    unchanged.
 
+// Integration tests: `allow-unwrap-in-tests` only covers `#[test]` fns and
+// `#[cfg(test)]` modules, not helper fns in a test crate.
+#![allow(clippy::unwrap_used)]
+
 use bytes::Bytes;
 use http::{HeaderMap, Method};
 use std::collections::HashMap;
@@ -160,7 +164,7 @@ fn test_bucket_config(name: &str) -> BucketConfig {
     );
     BucketConfig {
         name: name.to_string(),
-        backend_type: "s3".into(),
+        backend_type: multistore::types::BackendType::S3,
         backend_prefix: None,
         anonymous_access: true,
         allowed_roles: vec![],

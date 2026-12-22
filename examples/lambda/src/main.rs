@@ -119,7 +119,12 @@ async fn request_handler(req: Request) -> Result<Response<Body>, Error> {
     let query = uri.query().map(|q| q.to_string());
     let headers = parts.headers;
 
-    tracing::debug!(method = %method, uri = %uri, "incoming request");
+    tracing::debug!(
+        method = %method,
+        path = %uri.path(),
+        query = ?query.as_deref().map(multistore::auth::redact_query),
+        "incoming request"
+    );
 
     // AWS SDKs send STS AssumeRoleWithWebIdentity as a form-encoded POST body
     // rather than query parameters; collect a copy so the STS handler sees it.
@@ -153,7 +158,9 @@ async fn request_handler(req: Request) -> Result<Response<Body>, Error> {
                 for (k, v) in resp.headers.iter() {
                     builder = builder.header(k, v);
                 }
-                builder.body(resp.body).unwrap()
+                builder
+                    .body(resp.body)
+                    .expect("backend status and headers are already valid HTTP")
             }
         },
     )
@@ -171,5 +178,7 @@ fn build_lambda_response(result: ProxyResult) -> Response<Body> {
         builder = builder.header(key, value);
     }
 
-    builder.body(body).unwrap()
+    builder
+        .body(body)
+        .expect("gateway status and headers are already valid HTTP")
 }

@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.8.0](https://github.com/developmentseed/multistore/compare/v0.7.2...v0.8.0) (2026-10-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sts:** a role must set required_audiences and subject_conditions (use ["*"] to accept any subject); RoleConfig gains allow_missing_exp_from, which struct-literal constructors must add.
+
+### Features
+
+* **sts:** fail closed on empty trust fields, check token type, require exp, log successes ([#146](https://github.com/developmentseed/multistore/issues/146)) ([8c86e73](https://github.com/developmentseed/multistore/commit/8c86e73e8bf4b00635db15cb6b307a9a41d2f4b2))
+* **sts:** GetCallerIdentity + real configure-aws-credentials integration test ([#126](https://github.com/developmentseed/multistore/issues/126)) ([05f9e60](https://github.com/developmentseed/multistore/commit/05f9e60d21ce7bffe8d1cfd44f8075f927fdb8d9))
+
+
+### Bug Fixes
+
+* **cf-workers:** mark forwarded object responses no-transform ([#150](https://github.com/developmentseed/multistore/issues/150)) ([662314b](https://github.com/developmentseed/multistore/commit/662314b3cf6251fc1b7fdb135bdeff367a689322))
+
+## [0.7.2](https://github.com/developmentseed/multistore/compare/v0.7.1...v0.7.2) (2026-07-28)
+
+
+### Bug Fixes
+
+* **oidc-provider:** never block a caller on another's credential renewal ([#133](https://github.com/developmentseed/multistore/issues/133)) ([11a5556](https://github.com/developmentseed/multistore/commit/11a5556c910209a91284eaeef5421f7d726ea998))
+
+## [0.7.1](https://github.com/developmentseed/multistore/compare/v0.7.0...v0.7.1) (2026-07-27)
+
+
+### Bug Fixes
+
+* **copy:** authorize a versioned copy-source against its version ([#129](https://github.com/developmentseed/multistore/issues/129)) ([8261ebe](https://github.com/developmentseed/multistore/commit/8261ebef3f2a984c68c576f552ede3201acdaa82))
+* **copy:** resolve CopyObject sources on path-mapped and OIDC deployments ([#128](https://github.com/developmentseed/multistore/issues/128)) ([d2f56e6](https://github.com/developmentseed/multistore/commit/d2f56e6b5c7cda018749cc1d301760993e6bcde6))
+
 ## [0.7.0](https://github.com/developmentseed/multistore/compare/v0.6.4...v0.7.0) (2026-07-22)
 
 
