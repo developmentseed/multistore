@@ -1998,8 +1998,7 @@ fn versioned_get_forwards_a_header_signed_url_carrying_the_version() {
             .get("authorization")
             .expect("versioned read must be header-signed")
             .to_str()
-            .unwrap()
-            .to_string();
+            .unwrap();
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential="));
         // The signature must not be in the URL as well.
         assert!(!fwd.url.as_str().contains("X-Amz-Signature"));
@@ -2085,48 +2084,11 @@ fn versioned_read_of_a_non_s3_backend_is_rejected() {
     });
 }
 
-/// The version reaches the registry on a plain versioned `GET`, so a
-/// version-aware policy can refuse it — the same guarantee a versioned
-/// copy-source has.
+/// A versioned `GET` or `HEAD` reaches the registry as `GetObjectVersion`, so
+/// a policy that withholds that action refuses it — neither `get_object` nor
+/// `head_object` alone exposes a previous version's bytes or metadata.
 #[test]
-fn versioned_get_is_authorized_against_its_version() {
-    run(async {
-        let gw = ProxyGateway::new(
-            MockBackend,
-            RecordingRegistry {
-                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
-                versions: Arc::new(std::sync::Mutex::new(Vec::new())),
-                deny: None,
-                deny_versioned_reads: true,
-            },
-            MockCreds,
-            None,
-        );
-        let headers = HeaderMap::new();
-        let action = gw
-            .resolve_request(
-                Method::GET,
-                "/test-bucket/obj.txt",
-                Some("versionId=v42"),
-                &headers,
-                None,
-            )
-            .await;
-        match action {
-            HandlerAction::Response(resp) => assert_eq!(resp.status, 403),
-            other => panic!(
-                "expected 403 Response, got {:?}",
-                std::mem::discriminant(&other)
-            ),
-        }
-    });
-}
-
-/// A versioned `HEAD` reaches the registry as `GetObjectVersion`, so a
-/// policy that withholds that action refuses it — `head_object` alone must
-/// not expose a previous version's metadata.
-#[test]
-fn versioned_head_is_authorized_as_get_object_version() {
+fn versioned_reads_are_authorized_as_get_object_version() {
     run(async {
         let gw = ProxyGateway::new(
             MockBackend,
@@ -2139,21 +2101,23 @@ fn versioned_head_is_authorized_as_get_object_version() {
             MockCreds,
             None,
         );
-        let action = gw
-            .resolve_request(
-                Method::HEAD,
-                "/test-bucket/obj.txt",
-                Some("versionId=v42"),
-                &HeaderMap::new(),
-                None,
-            )
-            .await;
-        match action {
-            HandlerAction::Response(resp) => assert_eq!(resp.status, 403),
-            other => panic!(
-                "expected 403 Response, got {:?}",
-                std::mem::discriminant(&other)
-            ),
+        for method in [Method::GET, Method::HEAD] {
+            let action = gw
+                .resolve_request(
+                    method.clone(),
+                    "/test-bucket/obj.txt",
+                    Some("versionId=v42"),
+                    &HeaderMap::new(),
+                    None,
+                )
+                .await;
+            match action {
+                HandlerAction::Response(resp) => assert_eq!(resp.status, 403, "{method}"),
+                other => panic!(
+                    "{method}: expected 403 Response, got {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
         }
     });
 }
