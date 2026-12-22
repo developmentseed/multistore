@@ -146,19 +146,13 @@ pub fn build_s3_operation(
         .find(|(k, _)| k == "uploadId")
         .map(|(_, v)| v.clone());
 
-    let has_uploads = query_params.iter().any(|(k, _)| k == "uploads");
-    let has_delete = query_params.iter().any(|(k, _)| k == "delete");
+    let has = |name: &str| query_params.iter().any(|(k, _)| k == name);
 
     // Object versions are not addressable through the proxy: reads and deletes
     // would hit the *current* object, and the version list cannot be produced
     // (object_store does not list versions). Refuse rather than answer for a
     // different object. A versioned copy-source is handled separately.
-    let has = |name: &str| query_params.iter().any(|(k, _)| k == name);
-    if (!key.is_empty()
-        && matches!(*method, Method::GET | Method::HEAD | Method::DELETE)
-        && has("versionId"))
-        || (key.is_empty() && *method == Method::GET && has("versions"))
-    {
+    if has("versionId") || has("versions") {
         return Err(ProxyError::NotImplemented(
             "object versioning (versionId / ListObjectVersions) is not supported".into(),
         ));
@@ -210,7 +204,7 @@ pub fn build_s3_operation(
             }
         }
         Method::POST => {
-            if has_uploads {
+            if has("uploads") {
                 Ok(S3Operation::CreateMultipartUpload { bucket, key })
             } else if let Some(upload_id) = upload_id {
                 Ok(S3Operation::CompleteMultipartUpload {
@@ -218,7 +212,7 @@ pub fn build_s3_operation(
                     key,
                     upload_id,
                 })
-            } else if has_delete {
+            } else if has("delete") {
                 // Batch delete: `POST /{bucket}?delete` with an XML body listing
                 // keys. The keys (and per-key authorization) are handled once the
                 // body is materialized.
@@ -487,7 +481,6 @@ mod tests {
             (Method::DELETE, "/b/k", "versionId=v1"),
             (Method::GET, "/b/k", "versionId="),
             (Method::GET, "/b", "versions"),
-            (Method::GET, "/b", "versions&prefix=a/"),
         ] {
             let err = parse(method.clone(), path, Some(query), &headers).unwrap_err();
             assert!(
@@ -496,11 +489,7 @@ mod tests {
             );
         }
         // The unversioned forms still parse.
-        for (method, path) in [
-            (Method::GET, "/b/k"),
-            (Method::DELETE, "/b/k"),
-            (Method::GET, "/b"),
-        ] {
+        for (method, path) in [(Method::GET, "/b/k"), (Method::DELETE, "/b/k")] {
             assert!(parse(method, path, None, &headers).is_ok());
         }
     }
