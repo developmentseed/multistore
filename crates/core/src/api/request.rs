@@ -169,8 +169,17 @@ pub fn build_s3_operation(
         .find(|(k, _)| k == "uploadId")
         .map(|(_, v)| v.clone());
 
-    let has_uploads = query_params.iter().any(|(k, _)| k == "uploads");
-    let has_delete = query_params.iter().any(|(k, _)| k == "delete");
+    let has = |name: &str| query_params.iter().any(|(k, _)| k == name);
+
+    // Object versions are not addressable through the proxy: reads and deletes
+    // would hit the *current* object, and the version list cannot be produced
+    // (object_store does not list versions). Refuse rather than answer for a
+    // different object. A versioned copy-source is handled separately.
+    if has("versionId") || has("versions") {
+        return Err(ProxyError::NotImplemented(
+            "object versioning (versionId / ListObjectVersions) is not supported".into(),
+        ));
+    }
 
     match *method {
         Method::GET => {
@@ -183,10 +192,6 @@ pub fn build_s3_operation(
                     raw_query: query.map(|q| q.to_string()),
                 })
             } else {
-                // `?versionId=` is deliberately not carried here: the read
-                // path does not address versions, so the backend returns the
-                // current object and authorizing a version would describe a
-                // read that never happens. See `S3Operation::GetObject::version`.
                 Ok(S3Operation::GetObject {
                     bucket,
                     key,
@@ -218,7 +223,7 @@ pub fn build_s3_operation(
             }
         }
         Method::POST => {
-            if has_uploads {
+            if has("uploads") {
                 Ok(S3Operation::CreateMultipartUpload { bucket, key })
             } else if let Some(upload_id) = upload_id {
                 Ok(S3Operation::CompleteMultipartUpload {
@@ -226,7 +231,7 @@ pub fn build_s3_operation(
                     key,
                     upload_id,
                 })
-            } else if has_delete {
+            } else if has("delete") {
                 // Batch delete: `POST /{bucket}?delete` with an XML body listing
                 // keys. The keys (and per-key authorization) are handled once the
                 // body is materialized.
@@ -245,10 +250,6 @@ pub fn build_s3_operation(
                     upload_id,
                 })
             } else if !key.is_empty() {
-                // ponytail: deferred — versioned delete (`?versionId=`) and MFA
-                // delete are not handled; the version is ignored and the current
-                // object is deleted. Upgrade path: thread version-id through the
-                // forward. See .plans/2026-06-23-data-edit-operations-design.md.
                 Ok(S3Operation::DeleteObject { bucket, key })
             } else {
                 Err(ProxyError::InvalidRequest(
@@ -484,6 +485,31 @@ mod tests {
                 assert_eq!(src_version, None);
             }
             other => panic!("expected CopyObject, got {other:?}"),
+        }
+    }
+
+    /// Version-scoped requests are rejected rather than served as their
+    /// unversioned counterparts: the backend would otherwise return, or
+    /// delete, the *current* object for a request naming an older one.
+    #[test]
+    fn version_scoped_requests_are_rejected_not_implemented() {
+        let headers = http::HeaderMap::new();
+        for (method, path, query) in [
+            (Method::GET, "/b/k", "versionId=v1"),
+            (Method::HEAD, "/b/k", "versionId=v1"),
+            (Method::DELETE, "/b/k", "versionId=v1"),
+            (Method::GET, "/b/k", "versionId="),
+            (Method::GET, "/b", "versions"),
+        ] {
+            let err = parse(method.clone(), path, Some(query), &headers).unwrap_err();
+            assert!(
+                matches!(err, ProxyError::NotImplemented(_)),
+                "{method} {path}?{query} must be NotImplemented, got {err:?}"
+            );
+        }
+        // The unversioned forms still parse.
+        for (method, path) in [(Method::GET, "/b/k"), (Method::DELETE, "/b/k")] {
+            assert!(parse(method, path, None, &headers).is_ok());
         }
     }
 
