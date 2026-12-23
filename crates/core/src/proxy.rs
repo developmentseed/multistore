@@ -1116,12 +1116,19 @@ where
                 src_key,
                 src_version,
                 ..
+            }
+            | S3Operation::UploadPartCopy {
+                src_bucket,
+                src_key,
+                src_version,
+                ..
             } => {
                 Self::require_s3_backend(bucket_config)?;
                 // Resolve + authorize the source as a read. Reusing get_bucket
                 // with a synthetic GetObject applies the exact authorization a
                 // real GET of the source object would — the copy's destination
-                // write was already authorized by the main pipeline.
+                // write (PutObject, or UploadPart for a part copy) was already
+                // authorized by the main pipeline.
                 let src_op = S3Operation::GetObject {
                     bucket: src_bucket.clone(),
                     key: src_key.clone(),
@@ -1596,17 +1603,22 @@ where
         Ok(ProxyResult::xml(200, xml))
     }
 
-    /// Execute a server-side copy (`CopyObject`) via raw signed HTTP.
+    /// Execute a server-side copy (`CopyObject` or `UploadPartCopy`) via raw
+    /// signed HTTP.
     ///
     /// The copy is delegated to the backend S3: a signed `PUT` to the
     /// destination key carries `x-amz-copy-source` pointing at the source's
-    /// backend bucket/key. Only same-endpoint copies are supported (see
-    /// [`same_s3_endpoint`]) — a native S3 copy cannot reach across two
-    /// distinct backends.
+    /// backend bucket/key. For `UploadPartCopy` the destination URL also
+    /// carries `?partNumber=&uploadId=` (see [`build_backend_url`]), and
+    /// `x-amz-copy-source-range` is forwarded. Only same-endpoint copies are
+    /// supported (see [`same_s3_endpoint`]) — a native S3 copy cannot reach
+    /// across two distinct backends.
     ///
-    /// The backend's `CopyObjectResult` XML (and any 4xx/5xx, including the
-    /// "error embedded in a 200" case) is passed straight through: it carries
-    /// only an ETag + LastModified, neither of which needs rewriting.
+    /// The backend's `CopyObjectResult` / `CopyPartResult` XML (and any
+    /// 4xx/5xx, including the "error embedded in a 200" case) is passed
+    /// straight through: it carries only an ETag + LastModified, neither of
+    /// which needs rewriting, and S3 SDKs already detect an `<Error>` body on a
+    /// `200` for both operations.
     async fn execute_copy(
         &self,
         dest_config: &BucketConfig,
@@ -1641,8 +1653,14 @@ where
         // Forward the copy-relevant client headers. Every header here is signed
         // by `sign_s3_request`, so unlike the presigned PUT path, `x-amz-*`
         // headers are safe to pass through.
+        let is_part_copy = matches!(operation, S3Operation::UploadPartCopy { .. });
         for (name, val) in original_headers.iter() {
-            if is_copy_forward_header(name.as_str()) {
+            let forward = if is_part_copy {
+                is_part_copy_forward_header(name.as_str())
+            } else {
+                is_copy_forward_header(name.as_str())
+            };
+            if forward {
                 headers.insert(name.clone(), val.clone());
             }
         }
@@ -1738,7 +1756,8 @@ fn is_unforwardable_sse_param(name: &str) -> bool {
 /// Client request headers forwarded (and signed) onto a backend CopyObject PUT.
 /// The copy-source header itself and the client's own SigV4 headers
 /// (`authorization`, `x-amz-date`, `x-amz-content-sha256`, session token) are
-/// deliberately excluded — the request is re-signed for the backend.
+/// deliberately excluded — the request is re-signed for the backend. The
+/// source preconditions are shared with [`is_part_copy_forward_header`].
 fn is_copy_forward_header(name: &str) -> bool {
     matches!(
         name,
@@ -1754,12 +1773,35 @@ fn is_copy_forward_header(name: &str) -> bool {
             | "x-amz-acl"
             | "x-amz-storage-class"
             | "x-amz-website-redirect-location"
-            | "x-amz-copy-source-if-match"
+    ) || is_copy_source_precondition(name)
+        || name.starts_with("x-amz-meta-")
+        || name.starts_with("x-amz-server-side-encryption")
+}
+
+/// Client request headers forwarded (and signed) onto a backend
+/// `UploadPartCopy` PUT: the byte range to copy, the source preconditions, and
+/// the SSE-C key headers that every part of an SSE-C upload must repeat.
+///
+/// Narrower than [`is_copy_forward_header`] on purpose: a part carries no
+/// object metadata, tagging, ACL or storage class, since those are fixed by
+/// `CreateMultipartUpload`. Conversely `x-amz-copy-source-range` is part-copy
+/// only; `CopyObject` has no range parameter.
+fn is_part_copy_forward_header(name: &str) -> bool {
+    name == "x-amz-copy-source-range"
+        || is_copy_source_precondition(name)
+        || name.starts_with("x-amz-server-side-encryption-customer-")
+}
+
+/// The `x-amz-copy-source-if-*` conditional headers, which gate either kind of
+/// copy on the source object's ETag or modification time.
+fn is_copy_source_precondition(name: &str) -> bool {
+    matches!(
+        name,
+        "x-amz-copy-source-if-match"
             | "x-amz-copy-source-if-none-match"
             | "x-amz-copy-source-if-modified-since"
             | "x-amz-copy-source-if-unmodified-since"
-    ) || name.starts_with("x-amz-meta-")
-        || name.starts_with("x-amz-server-side-encryption")
+    )
 }
 
 impl<B, R, C> Dispatch for ProxyGateway<B, R, C>

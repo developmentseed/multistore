@@ -699,6 +699,126 @@ class TestMultipartUploads:
 
 
 # ---------------------------------------------------------------------------
+# Multipart copy (UploadPartCopy)
+# ---------------------------------------------------------------------------
+
+class TestMultipartCopy:
+    """Server-side multipart copy: CreateMultipartUpload -> UploadPartCopy x N
+    -> CompleteMultipartUpload, which the AWS CLI and boto3 use for any copy
+    over their 8 MB multipart threshold."""
+
+    @staticmethod
+    def _put_large(client, key: str, size: int) -> bytes:
+        # Distinct bytes per MiB so a misplaced or repeated range shows up.
+        body = b"".join(bytes([i % 251]) * MIB for i in range(size // MIB))
+        # Uploaded via the transfer manager so no single request exceeds the
+        # proxy's MAX_UPLOAD_BYTES (10 MiB) in this config.
+        client.upload_fileobj(BytesIO(body), "private-uploads", key)
+        return body
+
+    def test_managed_copy_over_8mb_uses_upload_part_copy(self):
+        """boto3's managed copy() of a 12 MiB object goes multipart with the
+        default TransferConfig, and the copy must match the source."""
+        client = static_client()
+        src = f"mpcopy-src-{uuid.uuid4()}.bin"
+        dst = f"mpcopy-dst-{uuid.uuid4()}.bin"
+        body = self._put_large(client, src, 12 * MIB)
+
+        part_copies = []
+        client.meta.events.register(
+            "before-call.s3.UploadPartCopy",
+            lambda **kwargs: part_copies.append(kwargs["params"]),
+        )
+        client.copy(
+            {"Bucket": "private-uploads", "Key": src}, "private-uploads", dst
+        )
+        assert len(part_copies) >= 2, "expected a multipart copy"
+
+        got = client.get_object(Bucket="private-uploads", Key=dst)
+        assert got["Body"].read() == body
+
+        client.delete_object(Bucket="private-uploads", Key=src)  # cleanup
+        client.delete_object(Bucket="private-uploads", Key=dst)
+
+    def test_upload_part_copy_with_and_without_range(self):
+        """Drive UploadPartCopy directly: part 1 is a ranged copy, part 2 a
+        whole-object copy. The completed object is their concatenation."""
+        client = static_client()
+        src = f"mpcopy-src-{uuid.uuid4()}.bin"
+        dst = f"mpcopy-dst-{uuid.uuid4()}.bin"
+        body = self._put_large(client, src, 9 * MIB)
+
+        upload_id = client.create_multipart_upload(
+            Bucket="private-uploads", Key=dst
+        )["UploadId"]
+        ranged = client.upload_part_copy(
+            Bucket="private-uploads",
+            Key=dst,
+            PartNumber=1,
+            UploadId=upload_id,
+            CopySource={"Bucket": "private-uploads", "Key": src},
+            CopySourceRange=f"bytes={MIB}-{6 * MIB - 1}",
+        )
+        whole = client.upload_part_copy(
+            Bucket="private-uploads",
+            Key=dst,
+            PartNumber=2,
+            UploadId=upload_id,
+            CopySource={"Bucket": "private-uploads", "Key": src},
+        )
+        assert ranged["CopyPartResult"]["ETag"]
+        assert whole["CopyPartResult"]["ETag"]
+        client.complete_multipart_upload(
+            Bucket="private-uploads",
+            Key=dst,
+            UploadId=upload_id,
+            MultipartUpload={
+                "Parts": [
+                    {"PartNumber": 1, "ETag": ranged["CopyPartResult"]["ETag"]},
+                    {"PartNumber": 2, "ETag": whole["CopyPartResult"]["ETag"]},
+                ]
+            },
+        )
+
+        got = client.get_object(Bucket="private-uploads", Key=dst)
+        assert got["Body"].read() == body[MIB : 6 * MIB] + body
+
+        client.delete_object(Bucket="private-uploads", Key=src)  # cleanup
+        client.delete_object(Bucket="private-uploads", Key=dst)
+
+    def test_upload_part_copy_denied_when_source_is_out_of_scope(self):
+        """A caller who may upload parts under allowed/ but not read denied/
+        cannot copy denied/ into its upload."""
+        full = static_client()
+        restricted = static_client(
+            access_key="AKTEST000000000002",
+            secret_key="testSecretKey00000000000000000002",
+        )
+        src = f"denied/mpcopy-{uuid.uuid4()}.bin"
+        dst = f"allowed/mpcopy-{uuid.uuid4()}.bin"
+        full.put_object(Bucket="private-uploads", Key=src, Body=b"secret")
+
+        upload_id = restricted.create_multipart_upload(
+            Bucket="private-uploads", Key=dst
+        )["UploadId"]
+        try:
+            with pytest.raises(ClientError) as exc:
+                restricted.upload_part_copy(
+                    Bucket="private-uploads",
+                    Key=dst,
+                    PartNumber=1,
+                    UploadId=upload_id,
+                    CopySource={"Bucket": "private-uploads", "Key": src},
+                )
+            assert exc.value.response["Error"]["Code"] == "AccessDenied"
+        finally:
+            restricted.abort_multipart_upload(
+                Bucket="private-uploads", Key=dst, UploadId=upload_id
+            )
+            full.delete_object(Bucket="private-uploads", Key=src)
+
+
+# ---------------------------------------------------------------------------
 # Byte-faithful keys
 # ---------------------------------------------------------------------------
 

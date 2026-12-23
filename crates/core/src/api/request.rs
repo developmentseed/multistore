@@ -10,8 +10,9 @@ use http::Method;
 /// Virtual-hosted-style: Host header `{bucket}.s3.example.com` with path `/{key}`
 ///
 /// `copy_source_override` replaces the `x-amz-copy-source` header when
-/// resolving a `CopyObject` source — see [`RequestInfo::copy_source`]. Pass
-/// `None` to use the header as the client sent it.
+/// resolving a `CopyObject` or `UploadPartCopy` source — see
+/// [`RequestInfo::copy_source`]. Pass `None` to use the header as the client
+/// sent it.
 ///
 /// [`RequestInfo::copy_source`]: crate::route_handler::RequestInfo::copy_source
 pub fn parse_s3_request(
@@ -39,7 +40,9 @@ pub fn parse_s3_request(
         }
     };
 
-    // Server-side copy (CopyObject) arrives as a PUT carrying `x-amz-copy-source`.
+    // Server-side copy (CopyObject, and UploadPartCopy when the PUT also
+    // carries `uploadId`/`partNumber`) arrives as a PUT carrying
+    // `x-amz-copy-source`.
     // It cannot go through the presigned forward path (which would drop the
     // header and overwrite the destination with an empty body), so it parses
     // into its own operation handled by `execute_copy`. Callers that invoke
@@ -60,31 +63,42 @@ pub fn parse_s3_request(
     build_s3_operation(method, bucket, key, query)
 }
 
-/// Build a [`CopyObject`](S3Operation::CopyObject) from the destination
-/// bucket/key and the `x-amz-copy-source` header value.
+/// Build a copy operation from the destination bucket/key and the
+/// `x-amz-copy-source` header value.
 ///
-/// `UploadPartCopy` (a copy-source PUT carrying `uploadId`/`partNumber`) is not
-/// supported and is rejected as `NotImplemented` — server-side multipart copy
-/// is a separate feature from single-request `CopyObject`.
+/// A copy-source PUT carrying `uploadId` is an
+/// [`UploadPartCopy`](S3Operation::UploadPartCopy) (it then also needs
+/// `partNumber`); otherwise it is a single-request
+/// [`CopyObject`](S3Operation::CopyObject). Both share the copy-source parsing
+/// and key validation.
 fn build_copy_object(
     dest_bucket: String,
     dest_key: String,
     copy_source: &str,
     query: Option<&str>,
 ) -> Result<S3Operation, ProxyError> {
-    let query_params = parse_query_params(query);
-    if query_params.iter().any(|(k, _)| k == "uploadId") {
-        // ponytail: UploadPartCopy deferred — same copy-source mechanism, but
-        // it targets an in-progress multipart upload. Add when a client needs
-        // server-side copy of objects larger than the 5 GB single-copy limit.
-        return Err(ProxyError::NotImplemented(
-            "server-side multipart copy (UploadPartCopy) is not supported".into(),
-        ));
-    }
-
     validate_key(&dest_key)?;
     let (src_bucket, src_key, src_version) = parse_copy_source(copy_source)?;
     validate_key(&src_key)?;
+
+    let query_params = parse_query_params(query);
+    let upload_id = query_params
+        .iter()
+        .find(|(k, _)| k == "uploadId")
+        .map(|(_, v)| v.clone());
+
+    if let Some(upload_id) = upload_id {
+        let part_number = parse_part_number(&query_params)?;
+        return Ok(S3Operation::UploadPartCopy {
+            bucket: dest_bucket,
+            key: dest_key,
+            upload_id,
+            part_number,
+            src_bucket,
+            src_key,
+            src_version,
+        });
+    }
 
     Ok(S3Operation::CopyObject {
         bucket: dest_bucket,
@@ -93,6 +107,15 @@ fn build_copy_object(
         src_key,
         src_version,
     })
+}
+
+/// Read the `partNumber` query parameter of a multipart part request.
+fn parse_part_number(query_params: &[(String, String)]) -> Result<u32, ProxyError> {
+    query_params
+        .iter()
+        .find(|(k, _)| k == "partNumber")
+        .and_then(|(_, v)| v.parse().ok())
+        .ok_or_else(|| ProxyError::InvalidRequest("missing partNumber".into()))
 }
 
 /// Parse an `x-amz-copy-source` value into `(bucket, key, versionId)`.
@@ -179,11 +202,7 @@ pub fn build_s3_operation(
         Method::HEAD => Ok(S3Operation::HeadObject { bucket, key }),
         Method::PUT => {
             if let Some(upload_id) = upload_id {
-                let part_number = query_params
-                    .iter()
-                    .find(|(k, _)| k == "partNumber")
-                    .and_then(|(_, v)| v.parse().ok())
-                    .ok_or_else(|| ProxyError::InvalidRequest("missing partNumber".into()))?;
+                let part_number = parse_part_number(&query_params)?;
 
                 Ok(S3Operation::UploadPart {
                     bucket,
@@ -192,8 +211,8 @@ pub fn build_s3_operation(
                     part_number,
                 })
             } else {
-                // `x-amz-copy-source` (CopyObject) is handled upstream in
-                // `parse_s3_request` before it reaches here. Callers that invoke
+                // `x-amz-copy-source` (CopyObject / UploadPartCopy) is handled
+                // upstream in `parse_s3_request` before it reaches here. Callers that invoke
                 // `build_s3_operation` directly (custom resolvers) are
                 // responsible for their own copy-source handling.
                 // ponytail: deferred — trailer checksums (`x-amz-checksum-*`)
@@ -494,10 +513,97 @@ mod tests {
         }
     }
 
+    /// A copy-source PUT carrying `partNumber`/`uploadId` is a part copy, not
+    /// a whole-object copy: it must keep the upload target and the source.
     #[test]
-    fn upload_part_copy_is_rejected_not_implemented() {
+    fn copy_source_put_with_upload_id_parses_as_upload_part_copy() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/src/dir/a%20b.bin".parse().unwrap());
+        let op = parse(
+            Method::PUT,
+            "/dst/k",
+            Some("partNumber=3&uploadId=abc"),
+            &headers,
+        )
+        .unwrap();
+        match op {
+            S3Operation::UploadPartCopy {
+                bucket,
+                key,
+                upload_id,
+                part_number,
+                src_bucket,
+                src_key,
+                src_version,
+            } => {
+                assert_eq!(bucket, "dst");
+                assert_eq!(key, "k");
+                assert_eq!(upload_id, "abc");
+                assert_eq!(part_number, 3);
+                assert_eq!(src_bucket, "src");
+                assert_eq!(src_key, "dir/a b.bin");
+                assert_eq!(src_version, None);
+            }
+            other => panic!("expected UploadPartCopy, got {other:?}"),
+        }
+    }
+
+    /// `x-amz-copy-source-range` does not change the parsed operation (it is
+    /// forwarded at dispatch), and a source `versionId` is kept so the source
+    /// read is authorized as versioned.
+    #[test]
+    fn upload_part_copy_with_range_and_version_parses() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-amz-copy-source",
+            "src/big.parquet?versionId=v7".parse().unwrap(),
+        );
+        headers.insert(
+            "x-amz-copy-source-range",
+            "bytes=0-8388607".parse().unwrap(),
+        );
+        let op = parse(
+            Method::PUT,
+            "/dst/big.parquet",
+            Some("uploadId=xyz&partNumber=1"),
+            &headers,
+        )
+        .unwrap();
+        match op {
+            S3Operation::UploadPartCopy {
+                part_number,
+                upload_id,
+                src_key,
+                src_version,
+                ..
+            } => {
+                assert_eq!(part_number, 1);
+                assert_eq!(upload_id, "xyz");
+                assert_eq!(src_key, "big.parquet");
+                assert_eq!(src_version.as_deref(), Some("v7"));
+            }
+            other => panic!("expected UploadPartCopy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_part_copy_without_part_number_is_rejected() {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-amz-copy-source", "/src/k".parse().unwrap());
+        for query in ["uploadId=abc", "uploadId=abc&partNumber=x"] {
+            let err = parse(Method::PUT, "/dst/k", Some(query), &headers).unwrap_err();
+            assert!(
+                matches!(err, ProxyError::InvalidRequest(_)),
+                "{query:?} must be InvalidRequest, got {err:?}"
+            );
+        }
+    }
+
+    /// A part copy validates the source key exactly as `CopyObject` does.
+    #[test]
+    fn upload_part_copy_rejects_a_degenerate_source_key() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/src/a/../b".parse().unwrap());
         let err = parse(
             Method::PUT,
             "/dst/k",
@@ -505,10 +611,7 @@ mod tests {
             &headers,
         )
         .unwrap_err();
-        assert!(
-            matches!(err, ProxyError::NotImplemented(_)),
-            "UploadPartCopy must be NotImplemented, got {err:?}"
-        );
+        assert!(matches!(err, ProxyError::InvalidRequest(_)), "got {err:?}");
     }
 
     #[test]
