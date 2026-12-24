@@ -289,6 +289,7 @@ mod tests {
                 backend_type: multistore::types::BackendType::S3,
                 backend_prefix: None,
                 anonymous_access: true,
+                cacheable: false,
                 allowed_roles: vec![],
                 backend_options: Default::default(),
             }],

@@ -19,12 +19,14 @@
 //! - [`middleware::Middleware`] — composable post-auth middleware for dispatch
 //! - [`backend::ForwardResponse`] — response type for backend forwarding (method on [`backend::ProxyBackend`])
 //! - [`router::Router`] — path-based route matching via `matchit` for efficient dispatch
+//! - [`chunk_cache`] — runtime-agnostic planning for chunk-aligned caching of ranged reads
 //! - [`proxy::ProxyGateway`] — the main request handler that ties everything together
 
 pub mod api;
 pub mod auth;
 pub(crate) mod aws_chunked;
 pub mod backend;
+pub mod chunk_cache;
 pub mod error;
 pub mod maybe_send;
 pub mod middleware;

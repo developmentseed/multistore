@@ -62,6 +62,15 @@ pub struct ForwardRequest {
     pub headers: HeaderMap,
     /// Unique request identifier for tracing and metering correlation.
     pub request_id: String,
+    /// Content identity (`{bucket}/{key}`) under which a runtime may cache
+    /// this read's bytes, or `None` when it must not.
+    ///
+    /// Set only for `GetObject` on a bucket with
+    /// [`BucketConfig::cacheable`](crate::types::BucketConfig::cacheable).
+    /// It never carries auth material (signatures, tokens, the caller), so
+    /// every authorized reader of the object shares one cache entry. See
+    /// [`crate::chunk_cache`].
+    pub cache_key: Option<String>,
 }
 
 impl ForwardRequest {
@@ -491,6 +500,7 @@ mod tests {
             url: "https://example.com/bucket/object".parse().unwrap(),
             headers,
             request_id: "test".into(),
+            cache_key: None,
         }
     }
 

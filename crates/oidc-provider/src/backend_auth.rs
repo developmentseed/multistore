@@ -233,6 +233,7 @@ mod tests {
             backend_type: BackendType::S3,
             backend_prefix: None,
             anonymous_access: false,
+            cacheable: false,
             allowed_roles: vec![],
             backend_options: opts,
         }
@@ -252,6 +253,7 @@ mod tests {
             backend_type: BackendType::S3,
             backend_prefix: None,
             anonymous_access: false,
+            cacheable: false,
             allowed_roles: vec![],
             backend_options: opts,
         }

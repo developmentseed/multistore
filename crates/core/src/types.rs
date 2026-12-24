@@ -35,6 +35,16 @@ pub struct BucketConfig {
     /// Whether this bucket allows anonymous (unsigned) access.
     pub anonymous_access: bool,
 
+    /// Whether object bytes read from this bucket may be kept in a shared
+    /// cache, such as the edge chunk cache in `multistore-cf-workers`.
+    ///
+    /// Authorization still runs on every request: the cache only replaces the
+    /// backend fetch for a request the gateway has already allowed. Enable it
+    /// only for content any authorized reader may see, since the cache key is
+    /// the content's identity, not the caller's. See [`crate::chunk_cache`].
+    #[serde(default)]
+    pub cacheable: bool,
+
     /// IAM role ARNs that are allowed to access this bucket.
     /// Empty means only anonymous access (if enabled) or long-lived credentials.
     #[serde(default)]
@@ -77,6 +87,7 @@ impl fmt::Debug for BucketConfig {
             .field("backend_type", &self.backend_type)
             .field("backend_prefix", &self.backend_prefix)
             .field("anonymous_access", &self.anonymous_access)
+            .field("cacheable", &self.cacheable)
             .field("allowed_roles", &self.allowed_roles)
             .field("backend_options", &redacted_opts)
             .finish()
@@ -724,6 +735,7 @@ mod tests {
             backend_type: BackendType::S3,
             backend_prefix: None,
             anonymous_access: true,
+            cacheable: false,
             allowed_roles: vec![],
             backend_options,
         }

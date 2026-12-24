@@ -160,6 +160,7 @@ mod tests {
             backend_type: crate::types::BackendType::S3,
             backend_prefix: None,
             anonymous_access: false,
+            cacheable: false,
             allowed_roles: vec![],
             backend_options,
         }

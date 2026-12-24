@@ -20,6 +20,7 @@ gcp = ["multistore/gcp"]
 [dependencies]
 multistore.workspace = true
 bytes.workspace = true
+serde_json.workspace = true
 http.workspace = true
 percent-encoding = "2"
 tracing.workspace = true

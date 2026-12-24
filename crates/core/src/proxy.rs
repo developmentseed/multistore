@@ -58,6 +58,7 @@ use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCO
 use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
 use crate::backend::ProxyBackend;
+use crate::chunk_cache;
 use crate::error::ProxyError;
 use crate::middleware::{
     CompletedRequest, Dispatch, DispatchContext, DispatchFuture, ErasedMiddleware, Middleware, Next,
@@ -947,7 +948,7 @@ where
 
         match operation {
             S3Operation::GetObject { key, .. } => {
-                let fwd = self
+                let mut fwd = self
                     .build_forward(
                         Method::GET,
                         bucket_config,
@@ -963,6 +964,9 @@ where
                         request_id,
                     )
                     .await?;
+                if bucket_config.cacheable {
+                    fwd.cache_key = Some(chunk_cache::content_key(&bucket_config.name, key));
+                }
                 tracing::debug!(path = fwd.url.path(), "GET via presigned URL");
                 Ok(HandlerAction::Forward(fwd))
             }
@@ -1177,6 +1181,7 @@ where
             url,
             headers: fwd_headers,
             request_id: request_id.to_string(),
+            cache_key: None,
         })
     }
 
@@ -1299,6 +1304,7 @@ where
             url,
             headers,
             request_id: request_id.to_string(),
+            cache_key: None,
         })
     }
 
