@@ -73,6 +73,7 @@ impl ProxyBackend for CasBackend {
             headers: HeaderMap::new(),
             body: (),
             content_length: Some(0),
+            error_code: None,
         })
     }
 
