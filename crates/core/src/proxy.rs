@@ -1223,8 +1223,7 @@ where
 
         let url = signer
             .signed_url(method.clone(), &path, PRESIGNED_URL_TTL)
-            .await
-            .map_err(ProxyError::from_object_store_error)?;
+            .await?;
 
         let mut fwd_headers = HeaderMap::new();
         for name in forward_header_names {
@@ -1427,8 +1426,7 @@ where
 
         let paginated = activity
             .call(store.list_paginated(prefix, opts), object_store_answered)
-            .await
-            .map_err(ProxyError::from_object_store_error)?;
+            .await?;
 
         // Build S3 XML response from paginated result
         let bucket_name = display_name.unwrap_or(&config.name);

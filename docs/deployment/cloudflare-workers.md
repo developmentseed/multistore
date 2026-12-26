@@ -44,8 +44,8 @@ main = "build/worker/shim.mjs"
 name = "multistore"
 
 [build]
-# worker-build ^0.7 to match the worker 0.7.x crate version.
-command = "cargo install worker-build --version '^0.7' && worker-build --release"
+# worker-build ^0.9 to match the worker 0.9.x crate version.
+command = "cargo install worker-build --version '^0.9' && worker-build --release"
 
 [vars]
 VIRTUAL_HOST_DOMAIN = "s3.example.com"

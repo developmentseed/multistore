@@ -423,11 +423,8 @@ pub enum S3Operation {
         ///
         /// Set only where the backend read is genuinely version-scoped — today
         /// that is the source half of a [`CopyObject`](Self::CopyObject), whose
-        /// `x-amz-copy-source` may carry `?versionId=`. A plain `GET` leaves
-        /// this `None` even when the client sends `?versionId=`, because the
-        /// proxy does not address versions on the read path and serves the
-        /// current object regardless; authorizing such a request as versioned
-        /// would describe a read that never happens.
+        /// `x-amz-copy-source` may carry `?versionId=`. A plain `GET` with
+        /// `?versionId=` is rejected at parse time (`501 NotImplemented`).
         ///
         /// A `Some(_)` here changes the authorization action to
         /// [`Action::GetObjectVersion`], so the shared policy
