@@ -1257,3 +1257,124 @@ fn presigned_through_cloudfront_is_accepted() {
         ));
     });
 }
+
+/// Presign a request, then replay it with the signature material moved from the
+/// query string into headers, as anyone holding the URL can: both forms sign
+/// the same text. Returns the outcome as presigned, then as replayed.
+fn replay_presigned_as_header_auth(
+    method: http::Method,
+    signed_at: chrono::DateTime<chrono::Utc>,
+    expires: u64,
+    extra_header: Option<(&'static str, &'static str)>,
+) -> [Result<crate::types::ResolvedIdentity, ProxyError>; 2] {
+    run(async {
+        let access_key_id = "ASIATEMP1234EXAMPLE";
+        let secret = "TempSecretKey1234567890EXAMPLE000000000000";
+        let token = "FwoGZXIvYXdzEBYaDGFiY2RlZjEyMzQ1Ng==";
+        let path = "/test-bucket/key.txt";
+        let date_stamp = signed_at.format("%Y%m%d").to_string();
+        let amz_date = signed_at.format("%Y%m%dT%H%M%SZ").to_string();
+        let resolver = MockResolver {
+            expected_token: token.into(),
+            creds: TemporaryCredentials {
+                access_key_id: access_key_id.into(),
+                secret_access_key: secret.into(),
+                session_token: token.into(),
+                expiration: chrono::Utc::now() + chrono::Duration::hours(1),
+                allowed_scopes: vec![],
+                assumed_role_id: "role-1".into(),
+                source_identity: "test".into(),
+            },
+        };
+        let config = MockConfig::empty();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "s3.example.com".parse().unwrap());
+        if let Some((name, value)) = extra_header {
+            headers.insert(name, value.parse().unwrap());
+        }
+
+        let presigned_query = sign_presigned(
+            &method,
+            path,
+            "s3.example.com",
+            access_key_id,
+            secret,
+            &date_stamp,
+            &amz_date,
+            "us-east-1",
+            expires,
+            Some(token),
+        );
+        let as_presigned = resolve_identity(
+            &method,
+            path,
+            &presigned_query,
+            &headers,
+            &config,
+            Some(&resolver),
+        )
+        .await;
+
+        let (query, signature) = presigned_query.split_once("&X-Amz-Signature=").unwrap();
+        headers.insert(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 \
+                 Credential={access_key_id}/{date_stamp}/us-east-1/s3/aws4_request, \
+                 SignedHeaders=host, Signature={signature}"
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers.insert("x-amz-date", amz_date.parse().unwrap());
+        headers.insert("x-amz-security-token", token.parse().unwrap());
+        let as_header =
+            resolve_identity(&method, path, query, &headers, &config, Some(&resolver)).await;
+
+        // Without its presigned params the query is not the text that was
+        // signed, so dropping them to look header-signed must not verify.
+        let stripped =
+            resolve_identity(&method, path, "", &headers, &config, Some(&resolver)).await;
+        assert!(
+            matches!(stripped, Err(ProxyError::SignatureDoesNotMatch)),
+            "{stripped:?}"
+        );
+
+        [as_presigned, as_header]
+    })
+}
+
+#[test]
+fn expired_presigned_url_replayed_as_header_auth_is_rejected() {
+    let signed_at = chrono::Utc::now() - chrono::Duration::minutes(50);
+    let [as_presigned, as_header] =
+        replay_presigned_as_header_auth(http::Method::GET, signed_at, 60, None);
+    assert!(
+        matches!(as_presigned, Err(ProxyError::ExpiredCredentials)),
+        "{as_presigned:?}"
+    );
+    assert!(
+        matches!(as_header, Err(ProxyError::InvalidRequest(_))),
+        "{as_header:?}"
+    );
+}
+
+#[test]
+fn presigned_put_replayed_as_header_auth_copy_is_rejected() {
+    let [as_presigned, as_header] = replay_presigned_as_header_auth(
+        http::Method::PUT,
+        chrono::Utc::now(),
+        3600,
+        // Would turn the presigned PUT into a CopyObject.
+        Some(("x-amz-copy-source", "/private-bucket/secret.csv")),
+    );
+    assert!(
+        matches!(as_presigned, Err(ProxyError::AccessDenied)),
+        "{as_presigned:?}"
+    );
+    assert!(
+        matches!(as_header, Err(ProxyError::InvalidRequest(_))),
+        "{as_header:?}"
+    );
+}
