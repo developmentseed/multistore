@@ -305,11 +305,14 @@ pub(super) fn verify_signed(
         .signed_headers
         .iter()
         .map(|name| {
+            // Every value of a repeated header is signed, comma-joined per the
+            // SigV4 spec. Otherwise a second value could be added unsigned.
             let value = headers
-                .get(name.as_str())
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim();
+                .get_all(name.as_str())
+                .iter()
+                .map(|v| v.to_str().unwrap_or("").trim())
+                .collect::<Vec<_>>()
+                .join(",");
             format!("{}:{}\n", name, value)
         })
         .collect();

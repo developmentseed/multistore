@@ -1466,6 +1466,47 @@ fn header_auth_with_an_unsigned_amz_header_is_rejected() {
 }
 
 #[test]
+fn header_auth_with_a_second_value_for_a_signed_header_is_rejected() {
+    // Its name is in `SignedHeaders`, so only the signature can catch the value.
+    let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    let path = "/test-bucket/key.txt";
+    let (date_stamp, amz_date) = now_stamps();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "s3.example.com".parse().unwrap());
+    headers.insert("x-amz-acl", "private".parse().unwrap());
+    headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+    headers.insert("x-amz-date", amz_date.parse().unwrap());
+    let auth = sign_request(
+        &http::Method::PUT,
+        path,
+        "",
+        &headers,
+        "AKIAIOSFODNN7EXAMPLE",
+        secret,
+        &date_stamp,
+        &amz_date,
+        "us-east-1",
+        &["host", "x-amz-acl", "x-amz-content-sha256", "x-amz-date"],
+        "UNSIGNED-PAYLOAD",
+    );
+    headers.insert("authorization", auth.parse().unwrap());
+    headers.append("x-amz-acl", "public-read".parse().unwrap());
+
+    let result = run(resolve_identity(
+        &http::Method::PUT,
+        path,
+        "",
+        &headers,
+        &MockConfig::with_credential(secret),
+        None,
+    ));
+    assert!(
+        matches!(result, Err(ProxyError::SignatureDoesNotMatch)),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn header_auth_through_cloudfront_is_accepted() {
     let result = resolve_header_auth(chrono::Utc::now(), SIGNED, Some(("x-amz-cf-id", "abc")));
     assert!(result.is_ok(), "{result:?}");
