@@ -45,10 +45,10 @@ pub async fn resolve_identity<C: CredentialRegistry>(
     let mode = if let Some(auth_header) = headers.get("authorization").and_then(|v| v.to_str().ok())
     {
         // A holder of a presigned URL can move its signature into the header:
-        // both forms sign the same text. Header auth checks neither the URL's
-        // validity window nor its unsigned `x-amz-*` headers, so accepting both
-        // would let the header lift those limits. The holder can't drop
-        // `X-Amz-Algorithm` to get past this, because it is signed.
+        // both forms sign the same text. Header auth doesn't check the URL's
+        // validity window, so accepting both would let the header lift it. The
+        // holder can't drop `X-Amz-Algorithm` to get past this, because it is
+        // signed.
         if is_presigned(query_string) {
             return Err(ProxyError::InvalidRequest(
                 "only one auth mechanism allowed: use either the Authorization header or \

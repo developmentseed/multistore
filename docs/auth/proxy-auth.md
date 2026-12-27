@@ -46,6 +46,12 @@ actions = ["get_object", "head_object"]
 
 Clients sign requests using standard AWS SigV4. Any S3-compatible client works without modification.
 
+Like S3, the proxy refuses a header-signed request, whether signed with a long-lived key or with temporary credentials, when:
+
+- `x-amz-date` is more than 15 minutes from the proxy's clock (`403 RequestTimeTooSkewed`)
+- it carries an `x-amz-*` header that isn't in `SignedHeaders` (`403 AccessDenied`). `x-amz-cf-id`, which CloudFront adds, is exempt. Any other intermediary that adds `x-amz-*` headers must strip them before the proxy.
+- `SignedHeaders` doesn't include `host` (`400 InvalidRequest`)
+
 ### Presigned URLs
 
 SigV4 material can also arrive in the **query string** instead of the `Authorization` header — i.e. a standard S3 [presigned URL](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html). The proxy verifies these the same way as header-signed requests: same credential lookup, same signature check, same authorization. This covers contexts that can't set an `Authorization` header, such as `<img>`/`<a>` tags and browser `fetch`.
