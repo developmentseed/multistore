@@ -142,7 +142,6 @@ fn signed_get_headers(
     secret_access_key: &str,
 ) -> HeaderMap {
     let (date_stamp, amz_date) = now_stamps();
-    let (date_stamp, amz_date) = (date_stamp.as_str(), amz_date.as_str());
     let region = "us-east-1";
     let payload_hash = "UNSIGNED-PAYLOAD";
 
@@ -158,8 +157,8 @@ fn signed_get_headers(
         &headers,
         access_key_id,
         secret_access_key,
-        date_stamp,
-        amz_date,
+        &date_stamp,
+        &amz_date,
         region,
         &["host", "x-amz-content-sha256", "x-amz-date"],
         payload_hash,
@@ -235,7 +234,6 @@ fn valid_signature_with_unsorted_query_params() {
         let config = MockConfig::with_credential(secret);
 
         let (date_stamp, amz_date) = now_stamps();
-        let (date_stamp, amz_date) = (date_stamp.as_str(), amz_date.as_str());
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -251,8 +249,8 @@ fn valid_signature_with_unsorted_query_params() {
             &headers,
             "AKIAIOSFODNN7EXAMPLE",
             secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &["host", "x-amz-content-sha256", "x-amz-date"],
             payload_hash,
@@ -449,7 +447,6 @@ fn temporary_credential_wrong_session_token_is_rejected() {
         };
 
         let (date_stamp, amz_date) = now_stamps();
-        let (date_stamp, amz_date) = (date_stamp.as_str(), amz_date.as_str());
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -465,8 +462,8 @@ fn temporary_credential_wrong_session_token_is_rejected() {
             &headers,
             "ASIATEMP1234EXAMPLE",
             secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &[
                 "host",
@@ -520,7 +517,6 @@ fn temporary_credential_wrong_signature_is_rejected() {
         let config = MockConfig::empty();
 
         let (date_stamp, amz_date) = now_stamps();
-        let (date_stamp, amz_date) = (date_stamp.as_str(), amz_date.as_str());
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -537,8 +533,8 @@ fn temporary_credential_wrong_signature_is_rejected() {
             &headers,
             "ASIATEMP1234EXAMPLE",
             wrong_secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &[
                 "host",
@@ -681,7 +677,6 @@ fn sigv4_list_objects_with_security_token_and_port() {
     let secret = "TempSecretKey1234567890EXAMPLE000000000000";
     let session_token = "FwoGZXIvYXdzEBYaDGFiY2RlZjEyMzQ1Ng";
     let (date_stamp, amz_date) = now_stamps();
-    let (date_stamp, amz_date) = (date_stamp.as_str(), amz_date.as_str());
     let payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     let mut headers = HeaderMap::new();
@@ -698,8 +693,8 @@ fn sigv4_list_objects_with_security_token_and_port() {
         &headers,
         "ASIATEMP1234EXAMPLE",
         secret,
-        date_stamp,
-        amz_date,
+        &date_stamp,
+        &amz_date,
         "us-east-1",
         &[
             "host",
@@ -780,7 +775,6 @@ fn temporary_credential_round_trip() {
         let config = MockConfig::empty();
 
         let (date_stamp, amz_date) = now_stamps();
-        let (date_stamp, amz_date) = (date_stamp.as_str(), amz_date.as_str());
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -796,8 +790,8 @@ fn temporary_credential_round_trip() {
             &headers,
             "ASIATEMP1234EXAMPLE",
             secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &[
                 "host",
@@ -1435,23 +1429,15 @@ fn resolve_header_auth(
 const SIGNED: &[&str] = &["host", "x-amz-content-sha256", "x-amz-date"];
 
 #[test]
-fn header_auth_outside_the_clock_skew_is_rejected() {
-    for minutes in [-16, 16] {
+fn header_auth_enforces_the_clock_skew() {
+    for (minutes, ok) in [(-16, false), (-14, true), (14, true), (16, false)] {
         let signed_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let result = resolve_header_auth(signed_at, SIGNED, None);
+        let skewed = matches!(result, Err(ProxyError::RequestTimeTooSkewed));
         assert!(
-            matches!(result, Err(ProxyError::RequestTimeTooSkewed)),
+            result.is_ok() == ok && skewed != ok,
             "{minutes} min: {result:?}"
         );
-    }
-}
-
-#[test]
-fn header_auth_within_the_clock_skew_is_accepted() {
-    for minutes in [-14, 14] {
-        let signed_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-        let result = resolve_header_auth(signed_at, SIGNED, None);
-        assert!(result.is_ok(), "{minutes} min: {result:?}");
     }
 }
 

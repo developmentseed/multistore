@@ -290,9 +290,6 @@ pub fn redact_query(query: &str) -> String {
 /// constant-time compare against the provided signature. Callers supply the
 /// already-canonicalized query, payload hash, and string-to-sign date so the
 /// header vs. presigned differences live entirely in the thin wrappers above.
-///
-/// This is the signature math only. The time and signed-header checks are in
-/// the wrappers.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_signed(
     method: &http::Method,
