@@ -133,6 +133,20 @@ def static_client(
     )
 
 
+def swap_body_after_signing(client, operation: str, old: bytes, new: bytes):
+    """Replace `old` with `new` in the body of `operation` once botocore has
+    signed it, as someone replaying a captured request would. Both must be the
+    same length, so that Content-Length still holds.
+    """
+    assert len(old) == len(new)
+
+    def swap(request, **_):
+        assert old in request.body
+        request.body = request.body.replace(old, new)
+
+    client.meta.events.register(f"before-send.s3.{operation}", swap)
+
+
 requires_oidc = pytest.mark.skipif(
     not os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
     reason="ACTIONS_ID_TOKEN_REQUEST_TOKEN not set (not running in GitHub Actions)",
@@ -265,6 +279,29 @@ class TestStaticCredentialWrites:
 
         # Cleanup
         client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_batch_delete_with_a_swapped_body_rejected(self):
+        """A key list changed after signing must not delete anything."""
+        client = static_client()
+        signed_key = f"test-swap-{uuid.uuid4()}.txt"
+        other_key = f"test-swap-{uuid.uuid4()}.txt"
+        for key in (signed_key, other_key):
+            client.put_object(Bucket="private-uploads", Key=key, Body=b"keep")
+
+        tampering = static_client()
+        swap_body_after_signing(
+            tampering, "DeleteObjects", signed_key.encode(), other_key.encode()
+        )
+        with pytest.raises(ClientError) as exc_info:
+            tampering.delete_objects(
+                Bucket="private-uploads", Delete={"Objects": [{"Key": signed_key}]}
+            )
+        error = exc_info.value.response["Error"]
+        assert error["Code"] == "XAmzContentSHA256Mismatch", error
+
+        for key in (signed_key, other_key):
+            client.head_object(Bucket="private-uploads", Key=key)  # still there
+            client.delete_object(Bucket="private-uploads", Key=key)
 
     def test_batch_delete(self):
         client = static_client()
@@ -668,6 +705,30 @@ class TestMultipartUploads:
         assert resp["Body"].read() == part1 + part2
 
         client.delete_object(Bucket="private-uploads", Key=key)
+
+    def test_multipart_complete_with_a_swapped_body_rejected(self):
+        """A part list changed after signing must not complete the upload."""
+        client = static_client()
+        key = f"test-mpu-swap-{uuid.uuid4()}.bin"
+        upload = {"Bucket": "private-uploads", "Key": key}
+        upload["UploadId"] = client.create_multipart_upload(**upload)["UploadId"]
+        part = client.upload_part(**upload, PartNumber=1, Body=b"D" * MIB)
+        parts = {"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]}
+
+        try:
+            tampering = static_client()
+            swap_body_after_signing(
+                tampering,
+                "CompleteMultipartUpload",
+                b"<PartNumber>1<",
+                b"<PartNumber>2<",
+            )
+            with pytest.raises(ClientError) as exc_info:
+                tampering.complete_multipart_upload(**upload, MultipartUpload=parts)
+            error = exc_info.value.response["Error"]
+            assert error["Code"] == "XAmzContentSHA256Mismatch", error
+        finally:
+            client.abort_multipart_upload(**upload)
 
     def test_multipart_abort(self):
         """AbortMultipartUpload tears down an in-progress upload."""

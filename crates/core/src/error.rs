@@ -43,6 +43,11 @@ pub enum ProxyError {
     #[error("entity too large")]
     EntityTooLarge,
 
+    /// The request body does not hash to its `x-amz-content-sha256` header.
+    /// Maps to S3's `400 XAmzContentSHA256Mismatch`.
+    #[error("the provided x-amz-content-sha256 header does not match what was computed")]
+    ContentSha256Mismatch,
+
     /// The request contains no authentication credentials.
     #[error("missing authentication")]
     MissingAuth,
@@ -108,6 +113,7 @@ impl ProxyError {
             Self::MalformedXml(_) => "MalformedXML",
             Self::NotImplemented(_) => "NotImplemented",
             Self::EntityTooLarge => "EntityTooLarge",
+            Self::ContentSha256Mismatch => "XAmzContentSHA256Mismatch",
             Self::MissingAuth => "AccessDenied",
             Self::ExpiredCredentials => "ExpiredToken",
             Self::RequestTimeTooSkewed => "RequestTimeTooSkewed",
@@ -132,6 +138,7 @@ impl ProxyError {
             Self::MalformedXml(_) => 400,
             Self::NotImplemented(_) => 501,
             Self::EntityTooLarge => 400,
+            Self::ContentSha256Mismatch => 400,
             Self::InvalidOidcToken(_) => 400,
             Self::RoleNotFound(_) => 403,
             Self::PreconditionFailed => 412,

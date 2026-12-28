@@ -1047,6 +1047,158 @@ fn batch_delete_all_denied_skips_backend() {
     });
 }
 
+// -- Signed body hash (x-amz-content-sha256) ------------------------------
+
+const CLIENT_KEY: &str = "AKCLIENT";
+const CLIENT_SECRET: &str = "client-secret";
+
+/// Knows one long-lived credential, so tests can send client-signed requests.
+#[derive(Clone)]
+struct SignedCreds;
+
+impl CredentialRegistry for SignedCreds {
+    async fn get_credential(
+        &self,
+        access_key_id: &str,
+    ) -> Result<Option<StoredCredential>, ProxyError> {
+        Ok((access_key_id == CLIENT_KEY).then(|| StoredCredential {
+            access_key_id: CLIENT_KEY.into(),
+            secret_access_key: CLIENT_SECRET.into(),
+            principal_name: "tester".into(),
+            allowed_scopes: vec![crate::types::AccessScope {
+                bucket: "test-bucket".into(),
+                prefixes: vec![],
+                actions: vec![Action::DeleteObject],
+            }],
+            created_at: chrono::Utc::now(),
+            expires_at: None,
+            enabled: true,
+        }))
+    }
+
+    async fn get_role(&self, _role_id: &str) -> Result<Option<RoleConfig>, ProxyError> {
+        Ok(None)
+    }
+}
+
+const DELETE: (&str, &str) = ("/test-bucket", "delete");
+const COMPLETE: (&str, &str) = ("/test-bucket/key", "uploadId=u1");
+
+/// Send a client-signed POST through the whole gateway: sign it over
+/// `payload_hash`, let `tamper` edit the signed headers, then deliver
+/// `sent_body`. Returns the status, the response XML and whether the backend
+/// was called.
+fn send_signed_post(
+    (path, query): (&str, &str),
+    payload_hash: &str,
+    tamper: impl FnOnce(&mut HeaderMap),
+    sent_body: &'static str,
+) -> (u16, String, bool) {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let backend = DeleteMockBackend {
+        captured: captured.clone(),
+    };
+    let gw = ProxyGateway::new(backend, MockRegistry, SignedCreds, None);
+
+    let mut headers = HeaderMap::new();
+    let url = url::Url::parse(&format!("https://proxy.example.com{path}?{query}")).unwrap();
+    crate::backend::request_signer::S3RequestSigner::new(
+        CLIENT_KEY.into(),
+        CLIENT_SECRET.into(),
+        "us-east-1".into(),
+        None,
+    )
+    .sign_request(&Method::POST, &url, &mut headers, payload_hash)
+    .unwrap();
+    tamper(&mut headers);
+
+    let req = RequestInfo::new(&Method::POST, path, Some(query), &headers, None);
+    let response = run(gw.handle_request(&req, (), |()| async move {
+        Ok::<_, String>(Bytes::from_static(sent_body.as_bytes()))
+    }));
+    let GatewayResponse::Response(result) = response else {
+        panic!("expected Response");
+    };
+    let xml = match result.body {
+        ProxyResponseBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+        ProxyResponseBody::Empty => String::new(),
+    };
+    let backend_called = captured.lock().unwrap().is_some();
+    (result.status, xml, backend_called)
+}
+
+const DELETE_A: &str = "<Delete><Object><Key>allowed/a.txt</Key></Object></Delete>";
+const DELETE_B: &str = "<Delete><Object><Key>allowed/b.txt</Key></Object></Delete>";
+const COMPLETE_A: &str = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a\"</ETag></Part></CompleteMultipartUpload>";
+const COMPLETE_B: &str = "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>\"b\"</ETag></Part></CompleteMultipartUpload>";
+
+/// A captured signed request must not be replayable with another body: the
+/// signature covers the hash, so only comparing the hash catches the swap.
+#[test]
+fn buffered_body_that_does_not_match_its_signed_hash_is_rejected() {
+    for (target, signed, sent) in [
+        (DELETE, DELETE_A, DELETE_B),
+        (DELETE, DELETE_A, ""),
+        (COMPLETE, COMPLETE_A, COMPLETE_B),
+        (COMPLETE, COMPLETE_A, ""),
+    ] {
+        let (status, xml, backend_called) =
+            send_signed_post(target, &hash_payload(signed.as_bytes()), |_| {}, sent);
+        assert_eq!(status, 400, "{target:?} {sent:?}: {xml}");
+        assert!(
+            xml.contains("<Code>XAmzContentSHA256Mismatch</Code>"),
+            "{target:?} {sent:?}: {xml}"
+        );
+        assert!(!backend_called, "{target:?} {sent:?} reached the backend");
+    }
+}
+
+#[test]
+fn buffered_body_that_matches_its_signed_hash_is_accepted() {
+    for (target, body) in [
+        (DELETE, DELETE_A),
+        (COMPLETE, COMPLETE_A),
+        // CreateMultipartUpload is signed over the hash of an empty body.
+        (("/test-bucket/key", "uploads"), ""),
+    ] {
+        let (status, xml, backend_called) =
+            send_signed_post(target, &hash_payload(body.as_bytes()), |_| {}, body);
+        assert_eq!(status, 200, "{target:?}: {xml}");
+        assert!(backend_called, "{target:?}");
+    }
+}
+
+/// The hash can't be edited or dropped to fit a new body, because it is part
+/// of the signed text.
+#[test]
+fn signed_body_hash_cannot_be_replaced_or_removed() {
+    let signed = hash_payload(DELETE_A.as_bytes());
+    let replace = |h: &mut HeaderMap| {
+        let hash = hash_payload(DELETE_B.as_bytes());
+        h.insert("x-amz-content-sha256", hash.parse().unwrap());
+    };
+    let remove = |h: &mut HeaderMap| {
+        h.remove("x-amz-content-sha256");
+    };
+    for (status, xml, backend_called) in [
+        send_signed_post(DELETE, &signed, replace, DELETE_B),
+        send_signed_post(DELETE, &signed, remove, DELETE_B),
+    ] {
+        assert_eq!(status, 403, "{xml}");
+        assert!(xml.contains("<Code>SignatureDoesNotMatch</Code>"), "{xml}");
+        assert!(!backend_called);
+    }
+}
+
+/// `UNSIGNED-PAYLOAD` is the client opting out of body signing, as in S3.
+#[test]
+fn unsigned_payload_body_is_not_hashed() {
+    let (status, xml, backend_called) =
+        send_signed_post(DELETE, UNSIGNED_PAYLOAD, |_| {}, DELETE_A);
+    assert_eq!(status, 200, "{xml}");
+    assert!(backend_called);
+}
+
 /// Backend that captures the headers forwarded to `send_raw`.
 #[derive(Clone)]
 struct CaptureHeadersBackend {

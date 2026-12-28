@@ -875,10 +875,18 @@ where
     /// action — multipart operations and batch delete. Middleware is not re-run
     /// here — it already executed during phase 1 when the `NeedsBody` action was
     /// produced.
+    ///
+    /// Refuses a body that doesn't match the request's `x-amz-content-sha256`.
     pub async fn handle_with_body(&self, pending: PendingRequest, body: Bytes) -> ProxyResult {
-        let result = match &pending.operation {
-            S3Operation::DeleteObjects { .. } => self.execute_delete_objects(&pending, body).await,
-            _ => self.execute_multipart(&pending, body).await,
+        let result = match (
+            check_body_hash(&pending.original_headers, &body),
+            &pending.operation,
+        ) {
+            (Err(err), _) => Err(err),
+            (Ok(()), S3Operation::DeleteObjects { .. }) => {
+                self.execute_delete_objects(&pending, body).await
+            }
+            (Ok(()), _) => self.execute_multipart(&pending, body).await,
         };
         match result {
             Ok(result) => {
@@ -1785,6 +1793,25 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
         }
     }
     HostStyle::Path
+}
+
+/// Check a buffered body against the `x-amz-content-sha256` its request was
+/// signed with.
+///
+/// The signature covers that header's value, not the body. Without this check a
+/// captured request verifies with any body, so a signed batch delete could be
+/// replayed to delete other keys. A missing header or an `UNSIGNED-PAYLOAD` or
+/// `STREAMING-…` sentinel means the client signed no whole-body hash.
+fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
+    match headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+    {
+        None | Some(UNSIGNED_PAYLOAD) => Ok(()),
+        Some(v) if v.starts_with("STREAMING-") => Ok(()),
+        Some(v) if v == hash_payload(body) => Ok(()),
+        Some(_) => Err(ProxyError::ContentSha256Mismatch),
+    }
 }
 
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
