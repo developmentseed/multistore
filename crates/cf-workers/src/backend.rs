@@ -9,7 +9,7 @@ use crate::fetch_connector::FetchConnector;
 use crate::headers::WsHeaders;
 use crate::response::headermap_from_js;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{future, StreamExt};
 use http::HeaderMap;
 use multistore::backend::ForwardResponse;
 use multistore::backend::{
@@ -22,8 +22,10 @@ use multistore::types::BucketConfig;
 use object_store::list::PaginatedListStore;
 use object_store::signer::Signer;
 use object_store::RetryConfig;
+use std::pin::pin;
 use std::sync::Arc;
-use worker::Fetch;
+use std::time::Duration;
+use worker::{Delay, Fetch};
 
 /// Backend for the Cloudflare Workers runtime.
 ///
@@ -67,9 +69,22 @@ fn new_fixed_length_stream(
 /// is for a backend that answers an error with something large.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
+/// Longest to hold up an error response while reading its code. A body normally
+/// arrives with its headers; the bound is for a backend that stalls.
+const ERROR_CODE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The S3 error code in `response`'s body, read from a clone so the body still
-/// streams to the client. `None` if the body has no code or can't be read.
+/// streams to the client. `None` if the body has no code, can't be read, or takes
+/// longer than [`ERROR_CODE_TIMEOUT`].
 async fn error_code(response: &web_sys::Response) -> Option<String> {
+    let read = pin!(read_error_code(response));
+    match future::select(read, Delay::from(ERROR_CODE_TIMEOUT)).await {
+        future::Either::Left((code, _)) => code,
+        future::Either::Right(_) => None,
+    }
+}
+
+async fn read_error_code(response: &web_sys::Response) -> Option<String> {
     let mut chunks = worker::ByteStream::from(response.clone().ok()?.body()?);
     let mut body = Vec::new();
     // Stop at the code rather than the end of the body, so a backend that
