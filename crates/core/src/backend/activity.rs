@@ -30,7 +30,8 @@ impl BackendActivity {
     }
 
     /// Run one backend call. `answered` says whether its result means the
-    /// backend responded, which an error response also does.
+    /// backend responded, which an error response also does. A response whose
+    /// body could not be read is an `Err` like any other, so not an answer.
     pub(crate) async fn call<T>(
         &self,
         call: impl Future<Output = T>,
@@ -49,12 +50,8 @@ impl BackendActivity {
         self.lock().deleted_keys = keys;
     }
 
-    /// Whether any call got a response.
-    pub(crate) fn reached(&self) -> bool {
-        self.lock().last_answered.is_some()
-    }
-
-    /// From the first call sent to the last response.
+    /// From the first call sent to the last response. `None` when no call got
+    /// one.
     pub(crate) fn elapsed(&self) -> Option<Duration> {
         let inner = self.lock();
         // A clock stepping back gives a negative delta; report zero.

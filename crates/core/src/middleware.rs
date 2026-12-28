@@ -45,8 +45,17 @@ pub struct CompletedRequest<'a> {
     pub was_forwarded: bool,
     /// Whether a backend answered, with any status, on any path: forwarded,
     /// listed, multipart, copied or batch-deleted. `false` for a request the
-    /// gateway refused, and for one that got no response (a DNS or connection
-    /// failure, or a timeout).
+    /// gateway refused, and for one that got no complete response (a DNS or
+    /// connection failure, or a timeout).
+    ///
+    /// Where the gateway or the runtime buffers the response, a connection
+    /// lost partway through the body also counts as no response. So `false`
+    /// does not prove that the backend did nothing: a write or delete whose
+    /// response was lost may still have taken effect.
+    ///
+    /// A list that fails before anything is sent, for example because its
+    /// credentials could not be fetched, can report `true`: `object_store`
+    /// errors do not tell that apart from an error the backend returned.
     pub reached_backend: bool,
     /// Time from sending the first backend request to the response of the last
     /// one. `None` when no backend answered. For a call whose response the
@@ -55,9 +64,11 @@ pub struct CompletedRequest<'a> {
     pub backend_time: Option<Duration>,
     /// The headers of the response, before the gateway adds `Server-Timing`.
     pub response_headers: &'a HeaderMap,
-    /// The S3 error code of an error response, for example `NoSuchKey`: the
+    /// The S3 error code of a failed request, for example `NoSuchKey`: the
     /// backend's own code when its response is relayed, otherwise the
-    /// gateway's. `None` on success and for a relayed `HEAD`, and when the
+    /// gateway's. Check it as well as `status`: S3 can report a failed
+    /// `CopyObject` or `CompleteMultipartUpload` inside a 200 response.
+    /// `None` on success and for a relayed `HEAD`, and when the
     /// runtime does not report it (see
     /// [`ForwardResponse::error_code`](crate::backend::ForwardResponse)).
     pub error_code: Option<&'a str>,

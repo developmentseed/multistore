@@ -634,6 +634,13 @@ where
             }
         };
 
+        // S3 can answer these with a 200 whose body is an `<Error>`. Other 200s
+        // are not searched: a DeleteResult has a `<Code>` for each failed key.
+        let can_fail_in_200 = matches!(
+            metadata.operation,
+            Some(S3Operation::CopyObject { .. } | S3Operation::CompleteMultipartUpload { .. })
+        );
+
         // Fire after_dispatch on all middleware
         let (response_headers, error_code) = match &response {
             GatewayResponse::Forward(r) => (&r.headers, r.error_code.clone()),
@@ -642,12 +649,15 @@ where
             GatewayResponse::Response(r) => (
                 &r.headers,
                 match &r.body {
-                    ProxyResponseBody::Bytes(b) if status >= 400 => error_code_from_xml(b),
+                    ProxyResponseBody::Bytes(b) if status >= 400 || can_fail_in_200 => {
+                        error_code_from_xml(b)
+                    }
                     _ => None,
                 },
             ),
         };
         let deleted_keys = metadata.activity.deleted_keys();
+        let backend_time = metadata.activity.elapsed();
         let completed = CompletedRequest {
             request_id: &metadata.request_id,
             identity: metadata.identity.as_ref(),
@@ -657,8 +667,8 @@ where
             response_bytes: resp_bytes,
             request_bytes,
             was_forwarded,
-            reached_backend: metadata.activity.reached(),
-            backend_time: metadata.activity.elapsed(),
+            reached_backend: backend_time.is_some(),
+            backend_time,
             response_headers,
             error_code: error_code.as_deref(),
             deleted_keys: &deleted_keys,

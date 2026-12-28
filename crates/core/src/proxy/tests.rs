@@ -2032,6 +2032,7 @@ impl Middleware for FactsRecorder {
                 S3Operation::CopyObject { .. } => "CopyObject",
                 S3Operation::DeleteObjects { .. } => "DeleteObjects",
                 S3Operation::CreateMultipartUpload { .. } => "CreateMultipartUpload",
+                S3Operation::CompleteMultipartUpload { .. } => "CompleteMultipartUpload",
                 _ => "other",
             }),
             error_code: c.error_code.map(str::to_string),
@@ -2051,6 +2052,8 @@ enum Answer {
     Ok,
     /// S3 answers 403 `AccessDenied`.
     Denied,
+    /// S3 answers 200, then fails: the body is an `<Error>`.
+    FailedIn200,
     /// No response at all: a DNS or connection failure.
     Unreachable,
 }
@@ -2069,7 +2072,7 @@ impl PaginatedListStore for FactsBackend {
     ) -> object_store::Result<object_store::list::PaginatedListResult> {
         use object_store::client::{HttpError, HttpErrorKind};
         match self.0 {
-            Answer::Ok => Ok(object_store::list::PaginatedListResult {
+            Answer::Ok | Answer::FailedIn200 => Ok(object_store::list::PaginatedListResult {
                 result: object_store::ListResult {
                     common_prefixes: vec![],
                     objects: vec![],
@@ -2104,7 +2107,7 @@ impl ProxyBackend for FactsBackend {
         let mut headers = HeaderMap::new();
         headers.insert("etag", "\"e\"".parse().unwrap());
         match self.0 {
-            Answer::Ok => Ok(ForwardResponse {
+            Answer::Ok | Answer::FailedIn200 => Ok(ForwardResponse {
                 status: 200,
                 headers,
                 body: (),
@@ -2143,6 +2146,7 @@ impl ProxyBackend for FactsBackend {
         let (status, body) = match self.0 {
             Answer::Ok => (200, "<DeleteResult></DeleteResult>"),
             Answer::Denied => (403, DENIED_XML),
+            Answer::FailedIn200 => (200, "<Error><Code>InternalError</Code></Error>"),
             Answer::Unreachable => return Err(ProxyError::BackendError("dns".into())),
         };
         Ok(RawResponse {
@@ -2305,6 +2309,23 @@ fn a_relayed_error_reports_the_backends_own_code() {
         "",
     );
     assert_eq!(copy.error_code.as_deref(), Some("AccessDenied"));
+}
+
+#[test]
+fn a_failure_inside_a_200_reports_its_code() {
+    for (name, method, query, source) in [
+        ("CopyObject", Method::PUT, None, Some("/src/k")),
+        (
+            "CompleteMultipartUpload",
+            Method::POST,
+            Some("uploadId=u"),
+            None,
+        ),
+    ] {
+        let f = facts(Answer::FailedIn200, method, "/bkt/k", query, source, "");
+        assert_eq!((f.operation, f.status), (Some(name), 200), "{f:?}");
+        assert_eq!(f.error_code.as_deref(), Some("InternalError"), "{name}");
+    }
 }
 
 #[test]
