@@ -384,27 +384,38 @@ mod tests {
         assert_eq!(captured_bytes.load(Ordering::SeqCst), 42_000);
     }
 
+    /// A completed request with no byte counts, for tests to override.
+    fn completed(response_headers: &http::HeaderMap) -> CompletedRequest<'_> {
+        CompletedRequest {
+            request_id: "req-1",
+            identity: None,
+            operation: None,
+            bucket: None,
+            status: 200,
+            response_bytes: None,
+            request_bytes: None,
+            was_forwarded: false,
+            reached_backend: true,
+            backend_time: None,
+            response_headers,
+            error_code: None,
+            deleted_keys: &[],
+            source_ip: None,
+        }
+    }
+
     #[test]
     fn after_dispatch_records_usage() {
         let (recorder, last_bytes, call_count) = RecordingRecorder::new();
         let middleware = MeteringMiddleware::new(NoopQuotaChecker, recorder);
 
         futures::executor::block_on(async {
+            let headers = http::HeaderMap::new();
             let completed = CompletedRequest {
-                request_id: "req-1",
-                identity: None,
-                operation: None,
                 bucket: Some("my-bucket"),
-                status: 200,
                 response_bytes: Some(1024),
-                request_bytes: None,
                 was_forwarded: true,
-                reached_backend: true,
-                backend_time: None,
-                response_headers: &http::HeaderMap::new(),
-                error_code: None,
-                deleted_keys: &[],
-                source_ip: None,
+                ..completed(&headers)
             };
             Middleware::after_dispatch(&middleware, &completed).await;
         });
@@ -419,21 +430,10 @@ mod tests {
         let middleware = MeteringMiddleware::new(NoopQuotaChecker, recorder);
 
         futures::executor::block_on(async {
+            let headers = http::HeaderMap::new();
             let completed = CompletedRequest {
-                request_id: "req-2",
-                identity: None,
-                operation: None,
-                bucket: None,
-                status: 200,
-                response_bytes: None,
                 request_bytes: Some(512),
-                was_forwarded: false,
-                reached_backend: true,
-                backend_time: None,
-                response_headers: &http::HeaderMap::new(),
-                error_code: None,
-                deleted_keys: &[],
-                source_ip: None,
+                ..completed(&headers)
             };
             Middleware::after_dispatch(&middleware, &completed).await;
         });
@@ -447,21 +447,10 @@ mod tests {
         let middleware = MeteringMiddleware::new(NoopQuotaChecker, recorder);
 
         futures::executor::block_on(async {
+            let headers = http::HeaderMap::new();
             let completed = CompletedRequest {
-                request_id: "req-3",
-                identity: None,
-                operation: None,
-                bucket: None,
                 status: 500,
-                response_bytes: None,
-                request_bytes: None,
-                was_forwarded: false,
-                reached_backend: true,
-                backend_time: None,
-                response_headers: &http::HeaderMap::new(),
-                error_code: None,
-                deleted_keys: &[],
-                source_ip: None,
+                ..completed(&headers)
             };
             Middleware::after_dispatch(&middleware, &completed).await;
         });
