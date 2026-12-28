@@ -5,7 +5,7 @@
 
 use crate::{BackendCredentials, HttpExchange, OidcProviderError};
 
-use super::CredentialExchange;
+use super::{error_document, CredentialExchange};
 
 /// Configuration for exchanging a JWT for Azure credentials.
 ///
@@ -67,14 +67,8 @@ fn parse_azure_token_response(json: &str) -> Result<BackendCredentials, OidcProv
         OidcProviderError::ExchangeError(format!("invalid Azure token response: {e}"))
     })?;
 
-    if let Some(err) = parsed.get("error") {
-        let desc = parsed
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        return Err(OidcProviderError::ExchangeError(format!(
-            "Azure AD error: {err} — {desc}"
-        )));
+    if let Some(err) = error_document(&parsed) {
+        return Err(err);
     }
 
     let access_token = parsed["access_token"]
@@ -116,6 +110,14 @@ mod tests {
     }
 
     #[test]
+    fn transient_error_stays_retryable() {
+        let json = r#"{"error": "temporarily_unavailable", "error_description": "try again"}"#;
+        let err = parse_azure_token_response(json).unwrap_err();
+        let proxy_err: multistore::error::ProxyError = err.into();
+        assert_eq!(proxy_err.status_code(), 503, "{proxy_err}");
+    }
+
+    #[test]
     fn parse_error_response() {
         let json = r#"{
             "error": "invalid_client",
@@ -123,7 +125,13 @@ mod tests {
         }"#;
 
         let err = parse_azure_token_response(json).unwrap_err();
-        assert!(err.to_string().contains("Azure AD error"));
+        // A rejection, like AWS STS's: a 502, not a retryable broker outage.
+        assert!(
+            matches!(&err, OidcProviderError::StsError { code, .. } if code == "invalid_client"),
+            "{err}"
+        );
+        let proxy_err: multistore::error::ProxyError = err.into();
+        assert_eq!(proxy_err.status_code(), 502);
     }
 
     #[test]

@@ -707,6 +707,7 @@ impl crate::middleware::Middleware for BlockMiddleware {
             status: 429,
             headers: HeaderMap::new(),
             body: ProxyResponseBody::Empty,
+            error: None,
         }))
     }
 }
@@ -770,9 +771,11 @@ fn middleware_passthrough_allows_request() {
 
 // -- Server-Timing tests --------------------------------------------------
 
-/// Mock backend that returns a canned ForwardResponse.
-#[derive(Clone)]
-struct ForwardMockBackend;
+/// Mock backend that returns a canned ForwardResponse, or fails to forward.
+#[derive(Clone, Default)]
+struct ForwardMockBackend {
+    fail: bool,
+}
 
 impl ProxyBackend for ForwardMockBackend {
     type ResponseBody = ();
@@ -783,6 +786,11 @@ impl ProxyBackend for ForwardMockBackend {
         _request: ForwardRequest,
         _body: (),
     ) -> Result<ForwardResponse<()>, ProxyError> {
+        if self.fail {
+            return Err(ProxyError::BackendError(
+                "fetch failed: connection reset".into(),
+            ));
+        }
         Ok(ForwardResponse {
             status: 200,
             headers: HeaderMap::new(),
@@ -814,7 +822,7 @@ impl ProxyBackend for ForwardMockBackend {
 }
 
 fn forward_gateway() -> ProxyGateway<ForwardMockBackend, MockRegistry, MockCreds> {
-    ProxyGateway::new(ForwardMockBackend, MockRegistry, MockCreds, None)
+    ProxyGateway::new(ForwardMockBackend::default(), MockRegistry, MockCreds, None)
 }
 
 fn extract_server_timing(response: &GatewayResponse<()>) -> Option<String> {
@@ -1629,7 +1637,7 @@ fn copy_succeeds_when_only_the_destination_has_minted_credentials() {
 
 /// Records every authorization the gateway asks for, and optionally denies
 /// one action so a half-authorized caller can be simulated.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RecordingRegistry {
     seen: Arc<std::sync::Mutex<Vec<(String, Action, String)>>>,
     /// Versions seen on read authorizations, in order.
@@ -1929,4 +1937,56 @@ fn registry_can_deny_a_versioned_copy_source() {
             "a denied versioned read must never reach the backend"
         );
     });
+}
+
+// ── The error behind a gateway-built response ─────────────────
+
+fn get_object<B, R>(gw: &ProxyGateway<B, R, MockCreds>) -> GatewayResponse<B::ResponseBody>
+where
+    B: ProxyBackend<Body = ()>,
+    R: BucketRegistry,
+{
+    let headers = HeaderMap::new();
+    let req = RequestInfo::new(&Method::GET, "/test-bucket/key.txt", None, &headers, None);
+    run(gw.handle_request(&req, (), |_| async { Ok::<_, String>(Bytes::new()) }))
+}
+
+fn response_error<S>(response: &GatewayResponse<S>) -> Option<&ProxyError> {
+    match response {
+        GatewayResponse::Response(r) => r.error.as_ref(),
+        GatewayResponse::Forward(_) => panic!("expected a gateway-built response"),
+    }
+}
+
+#[test]
+fn registry_error_is_kept_on_the_response() {
+    let gw = ProxyGateway::new(
+        MockBackend,
+        RecordingRegistry {
+            deny: Some(Action::GetObject),
+            ..Default::default()
+        },
+        MockCreds,
+        None,
+    );
+    let response = get_object(&gw);
+    assert!(matches!(
+        response_error(&response),
+        Some(ProxyError::AccessDenied)
+    ));
+}
+
+#[test]
+fn forward_error_is_kept_on_the_response() {
+    let gw = ProxyGateway::new(
+        ForwardMockBackend { fail: true },
+        MockRegistry,
+        MockCreds,
+        None,
+    );
+    let response = get_object(&gw);
+    assert!(matches!(
+        response_error(&response),
+        Some(ProxyError::BackendError(m)) if m.contains("connection reset")
+    ));
 }
