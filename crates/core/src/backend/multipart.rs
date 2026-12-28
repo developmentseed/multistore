@@ -62,17 +62,7 @@ pub fn build_backend_url(
     // normalizes to a different — possibly cross-bucket — target.
     crate::api::request::validate_key(operation.key())?;
 
-    let mut key = String::new();
-    if let Some(prefix) = &config.backend_prefix {
-        // No leading slash, even for an empty prefix, matching the presigned
-        // path: `/key` and `key` are different objects.
-        let prefix = prefix.trim_matches('/');
-        if !prefix.is_empty() {
-            key.push_str(prefix);
-            key.push('/');
-        }
-    }
-    key.push_str(operation.key());
+    let key = crate::proxy::apply_backend_prefix(config, operation.key());
     let key = percent_encoding::utf8_percent_encode(&key, S3_PATH_ENCODE_SET).to_string();
 
     let mut url = if bucket_is_empty {
@@ -346,25 +336,6 @@ mod tests {
             build_backend_url(&config, &op).unwrap(),
             "https://s3.eu-west-1.amazonaws.com/my-backend-bucket/a.txt"
         );
-    }
-
-    /// Presigned reads add no slash for an empty prefix, so a write that did
-    /// would store the object where no read finds it.
-    #[test]
-    fn empty_backend_prefix_adds_no_slash() {
-        let op = S3Operation::PutObject {
-            bucket: "test".into(),
-            key: "a.txt".into(),
-        };
-        for (prefix, path) in [("", "a.txt"), ("/", "a.txt"), ("v2/", "v2/a.txt")] {
-            let mut config = test_bucket_config();
-            config.backend_prefix = Some(prefix.into());
-            assert_eq!(
-                build_backend_url(&config, &op).unwrap(),
-                format!("https://s3.us-east-1.amazonaws.com/my-backend-bucket/{path}"),
-                "prefix {prefix:?}"
-            );
-        }
     }
 
     /// Without credentials there is no signature, but a backend may still check

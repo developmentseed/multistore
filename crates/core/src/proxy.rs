@@ -47,8 +47,7 @@
 //! three-variant [`HandlerAction`] directly.
 
 use crate::api::list::{
-    build_list_prefix, build_list_xml, build_list_xml_v1, parse_list_query_params, ListXmlParams,
-    ListXmlParamsV1,
+    build_list_xml, build_list_xml_v1, parse_list_query_params, ListXmlParams, ListXmlParamsV1,
 };
 use crate::api::list_rewrite::ListRewrite;
 use crate::api::request::{self, HostStyle};
@@ -112,11 +111,6 @@ const AWS_CHUNKED_FORWARD_HEADERS: &[&str] = &[
     "if-none-match",
 ];
 
-/// Whether [`AWS_CHUNKED_FORWARD_HEADERS`] lists this header.
-fn is_aws_chunked_header(name: &str) -> bool {
-    AWS_CHUNKED_FORWARD_HEADERS.contains(&name)
-}
-
 /// Whether a header is forwarded (and signed) on a re-signed write that isn't
 /// aws-chunked: `PutObject`, `UploadPart` and the multipart control requests.
 ///
@@ -134,10 +128,14 @@ fn is_plain_write_header(name: &str) -> bool {
 /// object so the backend can return 412.
 const PRECONDITION_HEADERS: &[&str] = &["if-match", "if-none-match"];
 
-/// Entity headers a re-signed `PutObject` forwards unsigned, as the presigned
-/// path does: S3 applies them either way, and a runtime that rewrites one can't
-/// break the signature.
-const PUT_UNSIGNED_HEADERS: &[&str] = &[
+/// Entity headers and preconditions `PutObject` forwards, presigned or
+/// re-signed. S3 applies them even when they are unsigned, and a runtime that
+/// rewrites an unsigned one can't break the signature. A re-signed request also
+/// signs those that match [`is_plain_write_header`].
+const PUT_FORWARD_HEADERS: &[&str] = &[
+    "content-type",
+    "content-length",
+    "content-md5",
     "content-disposition",
     "content-encoding",
     "content-language",
@@ -1067,10 +1065,12 @@ where
                 // An `aws-chunked` body can't be presigned (S3 only de-chunks a
                 // streaming-signed request, so a presigned PUT would store the
                 // raw chunk envelope) — stream-re-sign or reject it.
-                if let Some(fwd) = self
-                    .try_streaming_forward(bucket_config, operation, original_headers, request_id)
-                    .await?
-                {
+                if let Some(fwd) = self.try_streaming_forward(
+                    bucket_config,
+                    operation,
+                    original_headers,
+                    request_id,
+                )? {
                     return Ok(HandlerAction::Forward(fwd));
                 }
                 // A presigned URL can't carry the client's payload hash, so
@@ -1083,7 +1083,7 @@ where
                         operation,
                         hash,
                         is_plain_write_header,
-                        PUT_UNSIGNED_HEADERS,
+                        PUT_FORWARD_HEADERS,
                         original_headers,
                         request_id,
                     )?;
@@ -1109,18 +1109,7 @@ where
                         // `x-amz-*` headers on presigned requests, so they need
                         // the header-signing path. See
                         // .plans/2026-06-23-data-edit-operations-design.md.
-                        &[
-                            "content-type",
-                            "content-length",
-                            "content-md5",
-                            "content-disposition",
-                            "content-encoding",
-                            "content-language",
-                            "cache-control",
-                            "expires",
-                            "if-match",
-                            "if-none-match",
-                        ],
+                        PUT_FORWARD_HEADERS,
                         request_id,
                     )
                     .await?;
@@ -1164,15 +1153,12 @@ where
                 Self::require_s3_backend(bucket_config)?;
                 if matches!(operation, S3Operation::UploadPart { .. }) {
                     self.check_upload_size(original_headers)?;
-                    if let Some(fwd) = self
-                        .try_streaming_forward(
-                            bucket_config,
-                            operation,
-                            original_headers,
-                            request_id,
-                        )
-                        .await?
-                    {
+                    if let Some(fwd) = self.try_streaming_forward(
+                        bucket_config,
+                        operation,
+                        original_headers,
+                        request_id,
+                    )? {
                         return Ok(HandlerAction::Forward(fwd));
                     }
                 } else if crate::aws_chunked::streaming_upload(original_headers).is_some() {
@@ -1292,7 +1278,7 @@ where
     /// `aws-chunked`: stream an unsigned-payload upload through after re-signing
     /// the seed (returns the `Forward`), reject a signed-chunk one, or return
     /// `None` for a plain body so the caller takes its own path.
-    async fn try_streaming_forward(
+    fn try_streaming_forward(
         &self,
         config: &BucketConfig,
         operation: &S3Operation,
@@ -1316,7 +1302,7 @@ where
                     config,
                     operation,
                     sentinel,
-                    is_aws_chunked_header,
+                    |name| AWS_CHUNKED_FORWARD_HEADERS.contains(&name),
                     &[],
                     original_headers,
                     request_id,
@@ -1350,7 +1336,7 @@ where
     /// an aws-chunked upload, which S3 needs in order to de-chunk it; or
     /// `UNSIGNED-PAYLOAD`.
     ///
-    /// Client headers matching `signs` are forwarded and signed. Those in
+    /// Client headers matching `signs` are forwarded and signed. Others in
     /// `unsigned` are forwarded only, and so is `Content-Length`: the transfer
     /// framing is the runtime's to manage, so signing it risks a mismatch. A
     /// `DELETE` is sent without a body, so its `Content-Length` is dropped.
@@ -1385,7 +1371,7 @@ where
         // Forwarded unsigned (see the doc comment).
         for name in unsigned.iter().chain(&["content-length"]) {
             if let Some(v) = original_headers.get(*name) {
-                headers.insert(*name, v.clone());
+                headers.entry(*name).or_insert_with(|| v.clone());
             }
         }
         // Runtimes send no body with a DELETE. Declaring a length anyway makes
@@ -1428,19 +1414,19 @@ where
         let delimiter = &list_params.delimiter;
 
         // Build the full prefix including backend_prefix
-        let full_prefix = build_list_prefix(config, client_prefix);
+        let full_prefix = apply_backend_prefix(config, client_prefix);
 
         // Map start-after (V2) or marker (V1) to raw key space by prepending backend_prefix
         let offset = if list_params.is_v2 {
             list_params
                 .start_after
                 .as_ref()
-                .map(|sa| build_list_prefix(config, sa))
+                .map(|sa| apply_backend_prefix(config, sa))
         } else {
             list_params
                 .marker
                 .as_ref()
-                .map(|m| build_list_prefix(config, m))
+                .map(|m| apply_backend_prefix(config, m))
         };
 
         tracing::debug!(
@@ -1925,9 +1911,10 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-/// Map a client-visible key into the backend key space by prepending
-/// `backend_prefix`.
-fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
+/// Map a client-visible key (or list prefix) into the backend key space by
+/// prepending `backend_prefix`. Slashes around it are dropped, as `object_store`
+/// does when it presigns: `/key` and `key` are different objects.
+pub(crate) fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
     match &config.backend_prefix {
         Some(prefix) => {
             let p = prefix.trim_matches('/');

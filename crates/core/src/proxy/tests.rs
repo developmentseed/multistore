@@ -1283,24 +1283,20 @@ impl CredentialRegistry for SignedCreds {
     }
 }
 
-const DELETE: (&str, &str) = ("/test-bucket", "delete");
-
-/// Send a client-signed POST through the whole gateway: sign it over
+/// Send a client-signed batch delete through the whole gateway: sign it over
 /// `payload_hash`, let `tamper` edit the signed headers, then deliver
 /// `sent_body`. Returns the status, the response XML and whether the backend
 /// was called.
-fn send_signed_post(
-    target: (&str, &str),
+fn send_signed_delete(
     payload_hash: &str,
     tamper: impl FnOnce(&mut HeaderMap),
     sent_body: &'static str,
 ) -> (u16, String, bool) {
-    send_signed_post_with(target, payload_hash, &[], tamper, sent_body)
+    send_signed_delete_with(payload_hash, &[], tamper, sent_body)
 }
 
-/// Like [`send_signed_post`], with `extra` headers included in the signature.
-fn send_signed_post_with(
-    (path, query): (&str, &str),
+/// Like [`send_signed_delete`], with `extra` headers included in the signature.
+fn send_signed_delete_with(
     payload_hash: &str,
     extra: &[(&'static str, &str)],
     tamper: impl FnOnce(&mut HeaderMap),
@@ -1316,6 +1312,7 @@ fn send_signed_post_with(
     for (name, value) in extra {
         headers.insert(*name, value.parse().unwrap());
     }
+    let (path, query) = ("/test-bucket", "delete");
     let url = url::Url::parse(&format!("https://proxy.example.com{path}?{query}")).unwrap();
     crate::backend::request_signer::S3RequestSigner::new(
         CLIENT_KEY.into(),
@@ -1349,26 +1346,24 @@ const DELETE_B: &str = "<Delete><Object><Key>allowed/b.txt</Key></Object></Delet
 /// signature covers the hash, so only comparing the hash catches the swap.
 #[test]
 fn buffered_body_that_does_not_match_its_signed_hash_is_rejected() {
-    for (target, signed, sent) in [(DELETE, DELETE_A, DELETE_B), (DELETE, DELETE_A, "")] {
+    for sent in [DELETE_B, ""] {
         let (status, xml, backend_called) =
-            send_signed_post(target, &hash_payload(signed.as_bytes()), |_| {}, sent);
-        assert_eq!(status, 400, "{target:?} {sent:?}: {xml}");
+            send_signed_delete(&hash_payload(DELETE_A.as_bytes()), |_| {}, sent);
+        assert_eq!(status, 400, "{sent:?}: {xml}");
         assert!(
             xml.contains("<Code>XAmzContentSHA256Mismatch</Code>"),
-            "{target:?} {sent:?}: {xml}"
+            "{sent:?}: {xml}"
         );
-        assert!(!backend_called, "{target:?} {sent:?} reached the backend");
+        assert!(!backend_called, "{sent:?} reached the backend");
     }
 }
 
 #[test]
 fn buffered_body_that_matches_its_signed_hash_is_accepted() {
-    for (target, body) in [(DELETE, DELETE_A)] {
-        let (status, xml, backend_called) =
-            send_signed_post(target, &hash_payload(body.as_bytes()), |_| {}, body);
-        assert_eq!(status, 200, "{target:?}: {xml}");
-        assert!(backend_called, "{target:?}");
-    }
+    let (status, xml, backend_called) =
+        send_signed_delete(&hash_payload(DELETE_A.as_bytes()), |_| {}, DELETE_A);
+    assert_eq!(status, 200, "{xml}");
+    assert!(backend_called);
 }
 
 /// Streaming sentinels sign no whole-body hash, and nothing here checks chunk
@@ -1379,11 +1374,9 @@ fn buffered_body_with_a_streaming_sentinel_is_rejected() {
         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
     ] {
-        for (target, body) in [(DELETE, DELETE_A)] {
-            let (status, xml, backend_called) = send_signed_post(target, sentinel, |_| {}, body);
-            assert_eq!(status, 400, "{sentinel} {target:?}: {xml}");
-            assert!(!backend_called, "{sentinel} {target:?} reached the backend");
-        }
+        let (status, xml, backend_called) = send_signed_delete(sentinel, |_| {}, DELETE_A);
+        assert_eq!(status, 400, "{sentinel}: {xml}");
+        assert!(!backend_called, "{sentinel} reached the backend");
     }
 }
 
@@ -1400,8 +1393,8 @@ fn signed_body_hash_cannot_be_replaced_or_removed() {
         h.remove("x-amz-content-sha256");
     };
     for (status, xml, backend_called) in [
-        send_signed_post(DELETE, &signed, replace, DELETE_B),
-        send_signed_post(DELETE, &signed, remove, DELETE_B),
+        send_signed_delete(&signed, replace, DELETE_B),
+        send_signed_delete(&signed, remove, DELETE_B),
     ] {
         assert_eq!(status, 403, "{xml}");
         assert!(xml.contains("<Code>SignatureDoesNotMatch</Code>"), "{xml}");
@@ -1412,8 +1405,7 @@ fn signed_body_hash_cannot_be_replaced_or_removed() {
 /// `UNSIGNED-PAYLOAD` is the client opting out of body signing, as in S3.
 #[test]
 fn unsigned_payload_body_is_not_hashed() {
-    let (status, xml, backend_called) =
-        send_signed_post(DELETE, UNSIGNED_PAYLOAD, |_| {}, DELETE_A);
+    let (status, xml, backend_called) = send_signed_delete(UNSIGNED_PAYLOAD, |_| {}, DELETE_A);
     assert_eq!(status, 200, "{xml}");
     assert!(backend_called);
 }
@@ -1433,13 +1425,13 @@ fn batch_delete_body_is_checked_against_its_digest_headers() {
         let signed = [(name, digest.as_str())];
 
         let (status, xml, backend_called) =
-            send_signed_post_with(DELETE, UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_B);
+            send_signed_delete_with(UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_B);
         assert_eq!(status, 400, "{name}: {xml}");
         assert!(xml.contains("<Code>BadDigest</Code>"), "{name}: {xml}");
         assert!(!backend_called, "{name}: reached the backend");
 
         let (status, xml, backend_called) =
-            send_signed_post_with(DELETE, UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_A);
+            send_signed_delete_with(UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_A);
         assert_eq!(status, 200, "{name}: {xml}");
         assert!(backend_called, "{name}");
     }
