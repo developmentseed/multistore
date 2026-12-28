@@ -925,6 +925,8 @@ where
     /// action — multipart operations and batch delete. Middleware is not re-run
     /// here — it already executed during phase 1 when the `NeedsBody` action was
     /// produced.
+    ///
+    /// Refuses a body that doesn't match the request's `x-amz-content-sha256`.
     pub async fn handle_with_body(&self, pending: PendingRequest, body: Bytes) -> ProxyResult {
         self.complete_with_body(pending, body, &BackendActivity::default())
             .await
@@ -938,11 +940,15 @@ where
         body: Bytes,
         activity: &BackendActivity,
     ) -> ProxyResult {
-        let result = match &pending.operation {
-            S3Operation::DeleteObjects { .. } => {
+        let result = match (
+            check_body_hash(&pending.original_headers, &body),
+            &pending.operation,
+        ) {
+            (Err(err), _) => Err(err),
+            (Ok(()), S3Operation::DeleteObjects { .. }) => {
                 self.execute_delete_objects(&pending, body, activity).await
             }
-            _ => self.execute_multipart(&pending, body, activity).await,
+            (Ok(()), _) => self.execute_multipart(&pending, body, activity).await,
         };
         match result {
             Ok(result) => {
@@ -1584,6 +1590,8 @@ where
     ) -> Result<ProxyResult, ProxyError> {
         use crate::api::delete;
 
+        check_body_digests(&pending.original_headers, &body)?;
+
         let config = &pending.bucket_config;
         let bucket = pending.operation.bucket().unwrap_or_default();
 
@@ -1878,6 +1886,48 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
     HostStyle::Path
 }
 
+/// Check a buffered body against the `x-amz-content-sha256` its request was
+/// signed with.
+///
+/// The signature covers that header's value, not the body. Without this check a
+/// captured request verifies with any body, so a signed batch delete could be
+/// replayed to delete other keys. A missing header or `UNSIGNED-PAYLOAD` means
+/// the client chose not to sign the body. `STREAMING-…` sentinels are refused:
+/// buffered operations don't decode chunked bodies or check their signatures.
+fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
+    match headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+    {
+        None | Some(UNSIGNED_PAYLOAD) => Ok(()),
+        Some(v) if v == hash_payload(body) => Ok(()),
+        Some(_) => Err(ProxyError::ContentSha256Mismatch),
+    }
+}
+
+/// Check a batch-delete body against its `Content-MD5` and
+/// `x-amz-checksum-sha256` headers, when present.
+///
+/// The backend is sent a rebuilt body with its own digest, so it can't check
+/// these. For a request signed with `UNSIGNED-PAYLOAD` they are all that ties
+/// the key list to the signature. Not for multipart control requests: there
+/// `Content-MD5` is forwarded, and `x-amz-checksum-*` describes the object.
+///
+/// CRC checksums aren't checked: anyone can make a body that matches one, so
+/// they don't stop a swapped body.
+fn check_body_digests(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
+    let matches = |name: &str, digest: fn(&[u8]) -> String| {
+        headers
+            .get(name)
+            .is_none_or(|v| v.as_bytes() == digest(body).as_bytes())
+    };
+    if matches("content-md5", content_md5) && matches("x-amz-checksum-sha256", checksum_sha256) {
+        Ok(())
+    } else {
+        Err(ProxyError::BadDigest)
+    }
+}
+
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
     let xml = ErrorResponse::from_proxy_error(err, resource, request_id, debug).to_xml();
     ProxyResult {
@@ -1957,6 +2007,13 @@ fn content_md5(body: &[u8]) -> String {
     use base64::Engine;
     use md5::{Digest, Md5};
     base64::engine::general_purpose::STANDARD.encode(Md5::digest(body))
+}
+
+/// Compute the base64-encoded SHA-256 of `body`, as in `x-amz-checksum-sha256`.
+fn checksum_sha256(body: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body))
 }
 
 #[cfg(test)]
