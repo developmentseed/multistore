@@ -2,10 +2,9 @@
 //! S3 operations.
 //!
 //! These helpers build the backend URL and sign the request for the operations
-//! that go through [`ProxyBackend::send_raw`](crate::backend::ProxyBackend::send_raw):
-//! the multipart operations (CreateMultipartUpload, UploadPart,
-//! CompleteMultipartUpload, AbortMultipartUpload) and batch delete
-//! (DeleteObjects).
+//! that can't use a presigned URL: writes whose payload hash or `x-amz-*`
+//! headers must be signed (PutObject, the multipart operations), server-side
+//! copy, and batch delete.
 
 use crate::backend::request_signer::{header_value, S3RequestSigner};
 use crate::error::ProxyError;
@@ -32,12 +31,18 @@ pub(crate) const S3_PATH_ENCODE_SET: &percent_encoding::AsciiSet =
 
 /// Build the backend URL for an S3 operation.
 ///
-/// Used for multipart operations that go through raw signed HTTP.
+/// Used for operations that are header-signed rather than presigned.
 pub fn build_backend_url(
     config: &BucketConfig,
     operation: &S3Operation,
 ) -> Result<String, ProxyError> {
-    let endpoint = config.option("endpoint").unwrap_or("");
+    let endpoint = match config.option("endpoint") {
+        Some(endpoint) => endpoint.to_string(),
+        None => format!(
+            "https://s3.{}.amazonaws.com",
+            config.option("region").unwrap_or("us-east-1")
+        ),
+    };
     let base = endpoint.trim_end_matches('/');
     let bucket = config.option("bucket_name").unwrap_or("");
     let bucket_is_empty = bucket.is_empty();
@@ -103,7 +108,7 @@ pub fn build_backend_url(
 
 /// Sign an outbound S3 request using credentials from the bucket config.
 ///
-/// Used for multipart operations only. CRUD operations use presigned URLs.
+/// Used for writes that are header-signed rather than presigned.
 pub(crate) fn sign_s3_request(
     method: &Method,
     url: &str,
@@ -309,6 +314,24 @@ mod tests {
         assert!(
             url.contains("uploadId=2~abcdef1234567890")
                 || url.contains("uploadId=2%7Eabcdef1234567890")
+        );
+    }
+
+    /// `endpoint` is documented as optional, derived from `region`.
+    #[test]
+    fn endpoint_defaults_to_aws_for_the_region() {
+        let mut config = test_bucket_config();
+        config.backend_options.remove("endpoint");
+        config
+            .backend_options
+            .insert("region".into(), "eu-west-1".into());
+        let op = S3Operation::PutObject {
+            bucket: "test".into(),
+            key: "a.txt".into(),
+        };
+        assert_eq!(
+            build_backend_url(&config, &op).unwrap(),
+            "https://s3.eu-west-1.amazonaws.com/my-backend-bucket/a.txt"
         );
     }
 }
