@@ -82,6 +82,7 @@ fn build_copy_object(
         ));
     }
 
+    reject_unsupported_subresource(&Method::PUT, &dest_key, &query_params)?;
     validate_key(&dest_key)?;
     let (src_bucket, src_key, src_version) = parse_copy_source(copy_source)?;
     validate_key(&src_key)?;
@@ -157,6 +158,8 @@ pub fn build_s3_operation(
             "object versioning (versionId / ListObjectVersions) is not supported".into(),
         ));
     }
+
+    reject_unsupported_subresource(method, &key, &query_params)?;
 
     match *method {
         Method::GET => {
@@ -243,6 +246,98 @@ pub fn build_s3_operation(
             method
         ))),
     }
+}
+
+/// S3 subresources the proxy does not implement for reads. Without this list a
+/// `GET ?tagging` would return the object body and a `GET ?location` a listing.
+const UNSUPPORTED_READ_SUBRESOURCES: &[&str] = &[
+    // Object-level (`uploadId` on a read is ListParts)
+    "acl",
+    "attributes",
+    "legal-hold",
+    "retention",
+    "tagging",
+    "torrent",
+    "uploadId",
+    // Bucket-level (`uploads` is ListMultipartUploads)
+    "accelerate",
+    "analytics",
+    "cors",
+    "encryption",
+    "intelligent-tiering",
+    "inventory",
+    "lifecycle",
+    "location",
+    "logging",
+    "metadataConfiguration",
+    "metadataTable",
+    "metrics",
+    "notification",
+    "object-lock",
+    "ownershipControls",
+    "policy",
+    "policyStatus",
+    "publicAccessBlock",
+    "replication",
+    "requestPayment",
+    "session",
+    "uploads",
+    "versioning",
+    "website",
+];
+
+/// Refuse S3 operations the proxy does not implement but would otherwise
+/// mistake for a supported one.
+///
+/// S3 selects most operations by query parameter, so ignoring one changes the
+/// operation: `PUT ?tagging` would overwrite the object with the tagging XML,
+/// and `DELETE ?tagging` would delete it. Writes therefore fail closed, and
+/// accept only parameters known to be safe. Reads refuse known subresources
+/// and tolerate anything else (e.g. cache-busters), where the worst case is an
+/// unexpected response body.
+fn reject_unsupported_subresource(
+    method: &Method,
+    key: &str,
+    query_params: &[(String, String)],
+) -> Result<(), ProxyError> {
+    let supported: &[&str] = match *method {
+        Method::GET | Method::HEAD => {
+            return match query_params
+                .iter()
+                .find(|(k, _)| UNSUPPORTED_READ_SUBRESOURCES.contains(&k.as_str()))
+            {
+                Some((name, _)) => Err(ProxyError::NotImplemented(format!(
+                    "{method} with the `{name}` query parameter is not supported"
+                ))),
+                None => Ok(()),
+            };
+        }
+        Method::PUT => &["partNumber", "uploadId"],
+        Method::POST => &["delete", "uploadId", "uploads"],
+        Method::DELETE => &["uploadId"],
+        _ => return Ok(()), // rejected by the caller
+    };
+
+    // `x-id` is the operation name some SDKs append; `X-Amz-*` carries
+    // presigned-URL auth.
+    let unsupported = query_params.iter().find(|(k, _)| {
+        !supported.contains(&k.as_str())
+            && k != "x-id"
+            && !k.to_ascii_lowercase().starts_with("x-amz-")
+    });
+    if let Some((name, _)) = unsupported {
+        return Err(ProxyError::NotImplemented(format!(
+            "{method} with the `{name}` query parameter is not supported"
+        )));
+    }
+
+    // CreateBucket / DeleteBucket: there is no object to write or delete.
+    if key.is_empty() && matches!(*method, Method::PUT | Method::DELETE) {
+        return Err(ProxyError::NotImplemented(format!(
+            "bucket-level {method} is not supported"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a client-visible object key before any backend path is built.
@@ -560,5 +655,105 @@ mod tests {
         // Bucket-level operations (empty key) are unaffected.
         assert!(parse(Method::GET, "/b", None, &headers).is_ok());
         assert!(parse(Method::POST, "/b", Some("delete"), &headers).is_ok());
+    }
+
+    fn assert_not_implemented(method: Method, path: &str, query: Option<&str>) {
+        let res = parse(method.clone(), path, query, &http::HeaderMap::new());
+        assert!(
+            matches!(res, Err(ProxyError::NotImplemented(_))),
+            "{method} {path}?{query:?} must be NotImplemented, got {res:?}"
+        );
+    }
+
+    /// Ignoring the subresource would overwrite the object with the request
+    /// body (PUT) or delete it (DELETE).
+    #[test]
+    fn unsupported_write_subresources_are_rejected() {
+        for sub in [
+            "tagging",
+            "tagging=",
+            "acl",
+            "retention",
+            "legal-hold",
+            "tagging&versionId=v1",
+            "x-id=PutObjectTagging&tagging",
+            "%74agging",
+            "some-future-subresource",
+            // Known to the proxy, but not for these methods.
+            "uploads",
+            "delete",
+        ] {
+            assert_not_implemented(Method::PUT, "/b/k", Some(sub));
+            assert_not_implemented(Method::DELETE, "/b/k", Some(sub));
+        }
+        for sub in ["restore", "select&select-type=2"] {
+            assert_not_implemented(Method::POST, "/b/k", Some(sub));
+        }
+    }
+
+    #[test]
+    fn unsupported_subresource_on_copy_is_rejected() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-amz-copy-source", "/src/k".parse().unwrap());
+        for (path, query) in [("/b/k", Some("tagging")), ("/b", None)] {
+            let res = parse(Method::PUT, path, query, &headers);
+            assert!(
+                matches!(res, Err(ProxyError::NotImplemented(_))),
+                "copy to {path}?{query:?} must be NotImplemented, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_level_writes_are_rejected() {
+        for query in [None, Some("policy"), Some("versioning")] {
+            assert_not_implemented(Method::PUT, "/b", query);
+            assert_not_implemented(Method::DELETE, "/b", query);
+        }
+    }
+
+    #[test]
+    fn unsupported_read_subresources_are_rejected() {
+        for sub in ["location", "versioning", "versions", "uploads", "policy"] {
+            assert_not_implemented(Method::GET, "/b", Some(sub));
+        }
+        for sub in ["uploadId=x", "tagging", "acl", "attributes", "retention"] {
+            assert_not_implemented(Method::GET, "/b/k", Some(sub));
+        }
+    }
+
+    #[test]
+    fn benign_query_params_are_still_accepted() {
+        let presigned = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc&x-id=Op";
+        for (method, path, query) in [
+            (Method::GET, "/b/k", presigned),
+            (Method::PUT, "/b/k", presigned),
+            (Method::DELETE, "/b/k", presigned),
+            (
+                Method::PUT,
+                "/b/k",
+                "partNumber=1&uploadId=u&x-id=UploadPart",
+            ),
+            (
+                Method::DELETE,
+                "/b/k",
+                "uploadId=u&x-id=AbortMultipartUpload",
+            ),
+            (Method::POST, "/b/k", "uploads&x-id=CreateMultipartUpload"),
+            (Method::POST, "/b/k", "uploadId=u"),
+            (Method::POST, "/b", "delete&x-id=DeleteObjects"),
+            // Reads tolerate parameters S3 doesn't define (e.g. cache-busters).
+            (Method::GET, "/b/k", "_=123"),
+            (Method::GET, "/b/k", "response-content-type=text%2Fplain"),
+            (
+                Method::GET,
+                "/b",
+                "list-type=2&prefix=tagging&fetch-owner=true",
+            ),
+            (Method::HEAD, "/b", ""),
+        ] {
+            let res = parse(method.clone(), path, Some(query), &http::HeaderMap::new());
+            assert!(res.is_ok(), "{method} {path}?{query} failed: {res:?}");
+        }
     }
 }
