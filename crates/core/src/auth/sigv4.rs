@@ -1,4 +1,11 @@
 //! SigV4 signature parsing and verification for inbound requests.
+//!
+//! Two request shapes are supported:
+//! - **Header auth** — SigV4 material in the `Authorization` header
+//!   ([`parse_sigv4_auth`] + [`verify_sigv4_signature`]).
+//! - **Presigned URLs** — SigV4 material in the query string
+//!   ([`parse_sigv4_presigned`] + [`verify_sigv4_presigned`]). Browsers can't
+//!   set an `Authorization` header, so `<img>`/`<a>`/`fetch` use this form.
 
 use crate::error::ProxyError;
 use hmac::{Hmac, Mac};
@@ -7,7 +14,10 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Parsed SigV4 Authorization header.
+/// Parsed SigV4 credential scope, signed headers, and signature.
+///
+/// Shared by both header-based and presigned requests — only the *source* of
+/// these fields differs, not their meaning.
 #[derive(Debug, Clone)]
 pub struct SigV4Auth {
     /// The access key ID from the credential scope.
@@ -22,6 +32,20 @@ pub struct SigV4Auth {
     pub signed_headers: Vec<String>,
     /// The hex-encoded HMAC-SHA256 signature.
     pub signature: String,
+}
+
+/// SigV4 material extracted from a presigned URL's query string.
+#[derive(Debug, Clone)]
+pub struct PresignedSig {
+    /// The credential scope, signed headers, and signature.
+    pub auth: SigV4Auth,
+    /// The `X-Amz-Date` query param (`YYYYMMDDTHHMMSSZ`) — used as the
+    /// string-to-sign date instead of the `x-amz-date` header.
+    pub amz_date: String,
+    /// The `X-Amz-Expires` value, in seconds after `amz_date`.
+    pub expires: u64,
+    /// The `X-Amz-Security-Token`, percent-decoded, if present.
+    pub session_token: Option<String>,
 }
 
 /// Parse a SigV4 Authorization header.
@@ -54,25 +78,53 @@ pub fn parse_sigv4_auth(auth_header: &str) -> Result<SigV4Auth, ProxyError> {
     let signature =
         signature.ok_or_else(|| ProxyError::InvalidRequest("missing Signature".into()))?;
 
-    // Parse credential: AKID/date/region/service/aws4_request
-    let cred_parts: Vec<&str> = credential.split('/').collect();
-    if cred_parts.len() != 5 || cred_parts[4] != "aws4_request" {
-        return Err(ProxyError::InvalidRequest(
-            "malformed credential scope".into(),
-        ));
-    }
+    build_sigv4_auth(credential, signed_headers, signature)
+}
 
-    Ok(SigV4Auth {
-        access_key_id: cred_parts[0].to_string(),
-        date_stamp: cred_parts[1].to_string(),
-        region: cred_parts[2].to_string(),
-        service: cred_parts[3].to_string(),
-        signed_headers: signed_headers.split(';').map(String::from).collect(),
-        signature: signature.to_string(),
+/// Is this query string a SigV4 presigned request?
+///
+/// True when it carries `X-Amz-Algorithm=AWS4-HMAC-SHA256`.
+pub fn is_presigned(query: &str) -> bool {
+    query_param(query, "X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
+}
+
+/// Parse SigV4 material from a presigned URL query string.
+///
+/// Query param *values* are percent-decoded for parsing (e.g. `X-Amz-Credential`
+/// arrives as `AKID%2F.../aws4_request`). The raw, still-encoded query string is
+/// what gets canonicalized during verification — do not decode it there.
+pub fn parse_sigv4_presigned(query: &str) -> Result<PresignedSig, ProxyError> {
+    let require = |key: &str| {
+        query_param(query, key)
+            .map(decode)
+            .ok_or_else(|| ProxyError::InvalidRequest(format!("missing {key}")))
+    };
+
+    let credential = require("X-Amz-Credential")?;
+    let signed_headers = require("X-Amz-SignedHeaders")?;
+    let signature = require("X-Amz-Signature")?;
+    let amz_date = require("X-Amz-Date")?;
+    let expires = require("X-Amz-Expires")?
+        .parse::<u64>()
+        .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Expires".into()))?;
+
+    Ok(PresignedSig {
+        auth: build_sigv4_auth(&credential, &signed_headers, &signature)?,
+        amz_date,
+        expires,
+        session_token: query_param(query, "X-Amz-Security-Token").map(decode),
     })
 }
 
-/// Verify a SigV4 signature against a known secret key.
+/// Verify a header-auth SigV4 signature against a known secret key.
+///
+/// The string-to-sign date is read from the `x-amz-date` header; the payload
+/// hash is supplied by the caller (from `x-amz-content-sha256`).
+///
+/// Before checking the signature this also enforces, like S3, what the
+/// signature alone can't: that the request was signed within 15 minutes of now
+/// and that every `x-amz-*` header on it was signed. Errors are returned for
+/// those; `Ok(false)` means only that the signature didn't match.
 pub fn verify_sigv4_signature(
     method: &http::Method,
     uri_path: &str,
@@ -82,26 +134,197 @@ pub fn verify_sigv4_signature(
     secret_access_key: &str,
     payload_hash: &str,
 ) -> Result<bool, ProxyError> {
-    // Reconstruct canonical request
+    let amz_date = headers
+        .get("x-amz-date")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    check_request_time(amz_date)?;
+    // The signature already covers this header's value, as `payload_hash`.
+    check_amz_headers_signed(headers, auth, &["x-amz-content-sha256"])?;
+
+    let canonical_query = canonicalize_query_string(query_string);
+    verify_signed(
+        method,
+        uri_path,
+        &canonical_query,
+        headers,
+        auth,
+        secret_access_key,
+        payload_hash,
+        amz_date,
+    )
+}
+
+/// Verify a presigned-URL SigV4 signature against a known secret key.
+///
+/// Differs from header auth: `X-Amz-Signature` is excluded from the canonical
+/// query, the payload hash is the literal `UNSIGNED-PAYLOAD`, and the
+/// string-to-sign date comes from the `X-Amz-Date` query param.
+///
+/// Before checking the signature this also enforces what the signature alone
+/// can't: the URL's validity window and that every `x-amz-*` header on the
+/// request was signed. Errors are returned for those; `Ok(false)` means only
+/// that the signature didn't match.
+pub fn verify_sigv4_presigned(
+    method: &http::Method,
+    uri_path: &str,
+    query_string: &str,
+    headers: &HeaderMap,
+    presigned: &PresignedSig,
+    secret_access_key: &str,
+) -> Result<bool, ProxyError> {
+    check_presigned_window(&presigned.amz_date, presigned.expires)?;
+    check_amz_headers_signed(headers, &presigned.auth, &[])?;
+
+    // Canonical query is every param except the signature itself, sorted.
+    let canonical_query = canonicalize_query_string(
+        &query_string
+            .split('&')
+            .filter(|p| !p.starts_with("X-Amz-Signature="))
+            .collect::<Vec<_>>()
+            .join("&"),
+    );
+    verify_signed(
+        method,
+        uri_path,
+        &canonical_query,
+        headers,
+        &presigned.auth,
+        secret_access_key,
+        "UNSIGNED-PAYLOAD",
+        &presigned.amz_date,
+    )
+}
+
+/// How far a signer's clock may be from ours, matching S3.
+const MAX_CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(15);
+
+/// Parse a SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
+fn parse_amz_date(amz_date: &str) -> Result<chrono::DateTime<chrono::Utc>, ProxyError> {
+    chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+        .map(|d| d.and_utc())
+        .map_err(|_| ProxyError::InvalidRequest("missing or invalid x-amz-date".into()))
+}
+
+/// Reject a header-signed request whose `x-amz-date` is more than
+/// [`MAX_CLOCK_SKEW`] from now. Otherwise a captured request could be replayed
+/// for as long as its credential lives.
+fn check_request_time(amz_date: &str) -> Result<(), ProxyError> {
+    let age = chrono::Utc::now() - parse_amz_date(amz_date)?;
+    if age.abs() > MAX_CLOCK_SKEW {
+        tracing::warn!(%amz_date, "request time too skewed");
+        return Err(ProxyError::RequestTimeTooSkewed);
+    }
+    Ok(())
+}
+
+/// Longest presigned-URL lifetime accepted, in seconds (7 days, matching S3).
+const MAX_PRESIGNED_EXPIRES: u64 = 604_800;
+
+/// Reject a presigned request outside `[X-Amz-Date, X-Amz-Date + X-Amz-Expires]`.
+///
+/// Like S3, a signing time up to 15 minutes ahead of our clock is tolerated
+/// (signer clock drift); the trailing edge gets only a few seconds. The
+/// `X-Amz-Expires` cap also keeps the date arithmetic far from overflow on
+/// unauthenticated input.
+fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), ProxyError> {
+    const EXPIRY_SKEW: chrono::Duration = chrono::Duration::seconds(5);
+
+    if expires_secs > MAX_PRESIGNED_EXPIRES {
+        return Err(ProxyError::InvalidRequest(format!(
+            "X-Amz-Expires must be at most {MAX_PRESIGNED_EXPIRES} seconds"
+        )));
+    }
+    let signed = parse_amz_date(amz_date)?;
+    let now = chrono::Utc::now();
+
+    if now + MAX_CLOCK_SKEW < signed {
+        tracing::warn!(%amz_date, "presigned URL not yet valid");
+        return Err(ProxyError::AccessDenied);
+    }
+    if now > signed + chrono::Duration::seconds(expires_secs as i64) + EXPIRY_SKEW {
+        tracing::warn!(%amz_date, expires_secs, "presigned URL expired");
+        return Err(ProxyError::ExpiredCredentials);
+    }
+    Ok(())
+}
+
+/// Reject `x-amz-*` request headers that weren't signed (S3's
+/// `HeadersNotSigned`). Unsigned, they could change what a signed request does,
+/// e.g. `x-amz-copy-source` turns a signed PUT into a CopyObject.
+///
+/// `x-amz-cf-id` is exempt, as in S3: CloudFront (and edge-optimized API
+/// Gateway) adds it to every origin request.
+/// `optional` names further headers that may be left unsigned.
+fn check_amz_headers_signed(
+    headers: &HeaderMap,
+    auth: &SigV4Auth,
+    optional: &[&str],
+) -> Result<(), ProxyError> {
+    if let Some(name) = headers.keys().map(|k| k.as_str()).find(|name| {
+        name.starts_with("x-amz-")
+            && *name != "x-amz-cf-id"
+            && !optional.contains(name)
+            && !auth.signed_headers.iter().any(|h| h == name)
+    }) {
+        tracing::warn!(
+            header = name,
+            "signed request carries an unsigned x-amz-* header"
+        );
+        return Err(ProxyError::AccessDenied);
+    }
+    Ok(())
+}
+
+/// The query string with the `X-Amz-Signature` and `X-Amz-Security-Token`
+/// values replaced by `REDACTED`, for logging. A logged presigned URL is
+/// otherwise a working bearer credential until it expires. Use it wherever a
+/// request's query string is logged.
+pub fn redact_query(query: &str) -> String {
+    query
+        .split('&')
+        .map(|p| match p.split_once('=') {
+            Some((k @ ("X-Amz-Signature" | "X-Amz-Security-Token"), _)) => {
+                format!("{k}=REDACTED")
+            }
+            _ => p.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Shared core: reconstruct the canonical request, derive the signing key, and
+/// constant-time compare against the provided signature. Callers supply the
+/// already-canonicalized query, payload hash, and string-to-sign date so the
+/// header vs. presigned differences live entirely in the thin wrappers above.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_signed(
+    method: &http::Method,
+    uri_path: &str,
+    canonical_query: &str,
+    headers: &HeaderMap,
+    auth: &SigV4Auth,
+    secret_access_key: &str,
+    payload_hash: &str,
+    amz_date: &str,
+) -> Result<bool, ProxyError> {
     let canonical_headers: String = auth
         .signed_headers
         .iter()
         .map(|name| {
+            // Every value of a repeated header is signed, comma-joined per the
+            // SigV4 spec. Otherwise a second value could be added unsigned.
             let value = headers
-                .get(name.as_str())
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim();
+                .get_all(name.as_str())
+                .iter()
+                .map(|v| v.to_str().unwrap_or("").trim())
+                .collect::<Vec<_>>()
+                .join(",");
             format!("{}:{}\n", name, value)
         })
         .collect();
 
     let signed_headers_str = auth.signed_headers.join(";");
-
-    // SigV4 requires query parameters sorted alphabetically by key (then value).
-    // The raw query string from the URL may not be sorted, but the client SDK
-    // sorts them when constructing the canonical request for signing.
-    let canonical_query = canonicalize_query_string(query_string);
 
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -114,11 +337,6 @@ pub fn verify_sigv4_signature(
         "{}/{}/{}/aws4_request",
         auth.date_stamp, auth.region, auth.service
     );
-
-    let amz_date = headers
-        .get("x-amz-date")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
 
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{}\n{}",
@@ -150,13 +368,68 @@ pub fn verify_sigv4_signature(
             tracing::warn!("signing path has a literal space; pass the percent-encoded path, not the decoded one");
         }
         tracing::debug!(
-            canonical_request = %canonical_request,
+            // The canonical query still holds X-Amz-Security-Token.
+            canonical_request = %canonical_request
+                .lines()
+                .map(redact_query)
+                .collect::<Vec<_>>()
+                .join("\n"),
             string_to_sign = %string_to_sign,
             "SigV4 signature mismatch details — compare canonical_request with client-side (aws --debug)"
         );
     }
 
     Ok(matched)
+}
+
+/// Build a [`SigV4Auth`] from the raw credential scope, signed headers, and
+/// signature strings (decoded — no percent-encoding).
+///
+/// As in S3, `host` must be signed: without it the signature would verify on
+/// any deployment that shares the credential.
+fn build_sigv4_auth(
+    credential: &str,
+    signed_headers: &str,
+    signature: &str,
+) -> Result<SigV4Auth, ProxyError> {
+    // Parse credential: AKID/date/region/service/aws4_request
+    let cred_parts: Vec<&str> = credential.split('/').collect();
+    if cred_parts.len() != 5 || cred_parts[4] != "aws4_request" {
+        return Err(ProxyError::InvalidRequest(
+            "malformed credential scope".into(),
+        ));
+    }
+
+    let signed_headers: Vec<String> = signed_headers.split(';').map(String::from).collect();
+    if !signed_headers.iter().any(|h| h == "host") {
+        return Err(ProxyError::InvalidRequest(
+            "SignedHeaders must include host".into(),
+        ));
+    }
+
+    Ok(SigV4Auth {
+        access_key_id: cred_parts[0].to_string(),
+        date_stamp: cred_parts[1].to_string(),
+        region: cred_parts[2].to_string(),
+        service: cred_parts[3].to_string(),
+        signed_headers,
+        signature: signature.to_string(),
+    })
+}
+
+/// Look up a query param by exact key, returning its raw (still-encoded) value.
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+/// Percent-decode a query param value (lossy on invalid UTF-8).
+fn decode(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// Build the SigV4 canonical query string: every parameter as `key=value`,
@@ -245,6 +518,14 @@ mod tests {
         assert_eq!(
             canonicalize_query_string("versionId=v1&delete"),
             "delete=&versionId=v1"
+        );
+    }
+
+    #[test]
+    fn redact_query_hides_signature_and_token() {
+        assert_eq!(
+            super::redact_query("a=1&X-Amz-Signature=abc&X-Amz-Security-Token=t&b"),
+            "a=1&X-Amz-Signature=REDACTED&X-Amz-Security-Token=REDACTED&b"
         );
     }
 

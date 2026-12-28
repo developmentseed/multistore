@@ -157,7 +157,8 @@ async fn request_handler<R: BucketRegistry, C: CredentialRegistry>(
 
     tracing::debug!(
         method = %method,
-        uri = %uri,
+        path = %uri.path(),
+        query = ?uri.query().map(multistore::auth::redact_query),
         "incoming request"
     );
 

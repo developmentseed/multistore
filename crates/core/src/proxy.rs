@@ -694,7 +694,7 @@ where
             request_id = %request_id,
             method = %req.method,
             path = %req.path,
-            query = ?req.query,
+            query = ?req.query.map(auth::redact_query),
             "incoming request"
         );
 
@@ -713,7 +713,15 @@ where
             Ok(op) => op,
             Err(err) => return self.error_result(err, req.path, &request_id, req.source_ip),
         };
-        tracing::debug!(operation = ?operation, "parsed S3 operation");
+        match &operation {
+            // raw_query may carry a presigned URL's signature and session token.
+            S3Operation::ListBucket { bucket, raw_query } => tracing::debug!(
+                bucket,
+                raw_query = ?raw_query.as_deref().map(auth::redact_query),
+                "parsed S3 operation: ListBucket"
+            ),
+            _ => tracing::debug!(operation = ?operation, "parsed S3 operation"),
+        }
 
         // Resolve identity — use the original client-facing path and query for
         // signature verification when provided (e.g. path-mapping rewrites).
@@ -753,6 +761,33 @@ where
         } else {
             None
         };
+
+        // ponytail: encryption the write paths would silently drop (SSE-C, a
+        // named KMS key) is rejected, not supported. Plan: docs/reference/operations.md.
+        if matches!(
+            operation,
+            S3Operation::PutObject { .. }
+                | S3Operation::CreateMultipartUpload { .. }
+                | S3Operation::UploadPart { .. }
+        ) {
+            let query_names = req
+                .query
+                .unwrap_or("")
+                .split('&')
+                .map(|p| p.split('=').next().unwrap_or(""));
+            if req
+                .headers
+                .keys()
+                .map(|n| n.as_str())
+                .chain(query_names)
+                .any(is_unforwardable_sse_param)
+            {
+                let err = ProxyError::NotImplemented(
+                    "SSE-C and named SSE-KMS keys are not supported on writes".into(),
+                );
+                return self.error_result(err, req.path, &request_id, req.source_ip);
+            }
+        }
 
         // Build middleware context
         let ctx = DispatchContext {
@@ -1127,8 +1162,7 @@ where
 
         let url = signer
             .signed_url(method.clone(), &path, PRESIGNED_URL_TTL)
-            .await
-            .map_err(ProxyError::from_object_store_error)?;
+            .await?;
 
         let mut fwd_headers = HeaderMap::new();
         for name in forward_header_names {
@@ -1328,10 +1362,7 @@ where
             ..Default::default()
         };
 
-        let paginated = store
-            .list_paginated(prefix, opts)
-            .await
-            .map_err(ProxyError::from_object_store_error)?;
+        let paginated = store.list_paginated(prefix, opts).await?;
 
         // Build S3 XML response from paginated result
         let bucket_name = display_name.unwrap_or(&config.name);
@@ -1695,6 +1726,15 @@ fn build_copy_source_header(
         value.push_str(version);
     }
     Ok(value)
+}
+
+/// SSE parameters (header or query name) that no write path forwards and whose
+/// loss changes the encryption: SSE-C keys, and a named KMS key or context.
+fn is_unforwardable_sse_param(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-amz-server-side-encryption-customer-")
+        || name == "x-amz-server-side-encryption-aws-kms-key-id"
+        || name == "x-amz-server-side-encryption-context"
 }
 
 /// Client request headers forwarded (and signed) onto a backend CopyObject PUT.

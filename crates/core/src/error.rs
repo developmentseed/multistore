@@ -51,6 +51,11 @@ pub enum ProxyError {
     #[error("expired credentials")]
     ExpiredCredentials,
 
+    /// The request was signed too long before or after the proxy's current
+    /// time. SDKs recognize S3's `RequestTimeTooSkewed` code as a clock problem.
+    #[error("the difference between the request time and the server's time is too large")]
+    RequestTimeTooSkewed,
+
     /// The OIDC token provided for STS role assumption is invalid or untrusted.
     #[error("invalid OIDC token: {0}")]
     InvalidOidcToken(String),
@@ -116,6 +121,7 @@ impl ProxyError {
             Self::EntityTooLarge => "EntityTooLarge",
             Self::MissingAuth => "AccessDenied",
             Self::ExpiredCredentials => "ExpiredToken",
+            Self::RequestTimeTooSkewed => "RequestTimeTooSkewed",
             Self::InvalidOidcToken(_) => "InvalidIdentityToken",
             Self::RoleNotFound(_) => "AccessDenied",
             Self::BackendError(_) | Self::CredentialBrokerUnavailable(_) => "ServiceUnavailable",
@@ -132,7 +138,7 @@ impl ProxyError {
         match self {
             Self::BucketNotFound(_) | Self::NoSuchKey(_) => 404,
             Self::AccessDenied | Self::MissingAuth | Self::ExpiredCredentials => 403,
-            Self::SignatureDoesNotMatch => 403,
+            Self::SignatureDoesNotMatch | Self::RequestTimeTooSkewed => 403,
             Self::InvalidRequest(_) => 400,
             Self::MalformedXml(_) => 400,
             Self::NotImplemented(_) => 501,
@@ -167,9 +173,16 @@ impl ProxyError {
             other => other.to_string(),
         }
     }
+}
 
-    /// Convert an `object_store::Error` into a `ProxyError`.
-    pub fn from_object_store_error(e: object_store::Error) -> Self {
+/// Classify an `object_store` failure into the S3 error the client should see.
+///
+/// `NotFound`, `Precondition`, and `NotModified` map to their S3 equivalents
+/// (404 `NoSuchKey`, 412, 304). Everything else is a 503 `BackendError`
+/// carrying the store's message, which [`ProxyError::safe_message`] hides
+/// from clients. Lets call sites use `?` directly on `object_store` results.
+impl From<object_store::Error> for ProxyError {
+    fn from(e: object_store::Error) -> Self {
         match e {
             object_store::Error::NotFound { path, .. } => Self::NoSuchKey(path),
             object_store::Error::Precondition { .. } => Self::PreconditionFailed,
@@ -193,6 +206,43 @@ mod tests {
         let msg = err.safe_message();
         assert_ne!(msg, "Internal server error");
         assert!(msg.contains("InvalidIdentityToken"), "got: {msg}");
+    }
+
+    #[test]
+    fn object_store_errors_classify_to_s3_equivalents() {
+        let not_found = object_store::Error::NotFound {
+            path: "a/b.txt".into(),
+            source: "gone".into(),
+        };
+        assert!(matches!(ProxyError::from(not_found), ProxyError::NoSuchKey(p) if p == "a/b.txt"));
+
+        let precondition = object_store::Error::Precondition {
+            path: "a/b.txt".into(),
+            source: "etag mismatch".into(),
+        };
+        assert!(matches!(
+            ProxyError::from(precondition),
+            ProxyError::PreconditionFailed
+        ));
+
+        let not_modified = object_store::Error::NotModified {
+            path: "a/b.txt".into(),
+            source: "same".into(),
+        };
+        assert!(matches!(
+            ProxyError::from(not_modified),
+            ProxyError::NotModified
+        ));
+
+        let other = object_store::Error::Generic {
+            store: "S3",
+            source: "boom".into(),
+        };
+        let err = ProxyError::from(other);
+        assert!(matches!(err, ProxyError::BackendError(_)));
+        assert_eq!(err.status_code(), 503);
+        // 5xx detail stays out of the client-facing message.
+        assert_eq!(err.safe_message(), "Service unavailable");
     }
 
     #[test]

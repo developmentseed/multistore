@@ -20,11 +20,12 @@ The proxy returns S3-compatible error responses in XML format:
 | SignatureDoesNotMatch | 403 | `SignatureDoesNotMatch` | SigV4 signature verification failed |
 | MissingAuth | 403 | `AccessDenied` | Authentication required but no credentials provided |
 | ExpiredCredentials | 403 | `ExpiredToken` | Temporary credentials have expired |
+| RequestTimeTooSkewed | 403 | `RequestTimeTooSkewed` | `x-amz-date` on a header-signed request is more than 15 minutes from the proxy's clock |
 | InvalidOidcToken | 400 | `InvalidIdentityToken` | JWT validation failed (bad signature, untrusted issuer, etc.) |
 | RoleNotFound | 403 | `AccessDenied` | Requested role doesn't exist in config |
 | InvalidRequest | 400 | `InvalidRequest` | Malformed S3 request |
 | MalformedXml | 400 | `MalformedXML` | Request body XML is malformed, empty, or exceeds limits (e.g. a batch delete naming no objects or more than 1000 keys) |
-| NotImplemented | 501 | `NotImplemented` | Recognized but unsupported operation (e.g. cross-store `CopyObject`, `UploadPartCopy`) |
+| NotImplemented | 501 | `NotImplemented` | Recognized but unsupported operation (e.g. cross-store `CopyObject`, `UploadPartCopy`, SSE-C or named-KMS-key writes) |
 | EntityTooLarge | 400 | `EntityTooLarge` | Upload `Content-Length` exceeds the configured maximum body size |
 | BackendError | 503 | `ServiceUnavailable` | Backend object store is unreachable or returned an error |
 | BackendAuthError | 502 | `BackendAuthenticationFailed` | The backend's identity broker rejected the proxy's federated identity (AWS STS, Azure AD, GCP STS or IAM), or the proxy could not sign its assertion |

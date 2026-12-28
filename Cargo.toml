@@ -27,8 +27,8 @@ resolver = "2"
 version = "0.8.0" # x-release-please-version
 edition = "2021"
 license = "MIT"
-# Floor set by the dependency tree (crc-fast via object_store); verified with `cargo +1.89 check`.
-rust-version = "1.89"
+# worker 0.9 requires 1.91.
+rust-version = "1.91"
 
 # Opted into per crate with `[lints] workspace = true`.
 [workspace.lints.rust]
@@ -94,8 +94,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Cloudflare Workers
-# worker 0.7.5+ requires wasm-streams 0.5, which needs reqwest 0.13.2+ (via object_store 0.14)
-worker = "0.7.5"
+# >=0.9: its wasm-streams 0.7 (private exports) links beside reqwest's 0.5; worker 0.8's 0.6 hit duplicate symbols.
+# Bump worker-build in examples/cf-workers/wrangler*.toml, ci.yml and docs/ with the major.
+worker = "0.9"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
