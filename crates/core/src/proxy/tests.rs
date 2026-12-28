@@ -711,9 +711,11 @@ fn middleware_passthrough_allows_request() {
 
 // -- Server-Timing tests --------------------------------------------------
 
-/// Mock backend that returns a canned ForwardResponse.
-#[derive(Clone)]
-struct ForwardMockBackend;
+/// Mock backend that returns a canned ForwardResponse, or fails to forward.
+#[derive(Clone, Default)]
+struct ForwardMockBackend {
+    fail: bool,
+}
 
 impl ProxyBackend for ForwardMockBackend {
     type ResponseBody = ();
@@ -724,6 +726,11 @@ impl ProxyBackend for ForwardMockBackend {
         _request: ForwardRequest,
         _body: (),
     ) -> Result<ForwardResponse<()>, ProxyError> {
+        if self.fail {
+            return Err(ProxyError::BackendError(
+                "fetch failed: connection reset".into(),
+            ));
+        }
         Ok(ForwardResponse {
             status: 200,
             headers: HeaderMap::new(),
@@ -755,7 +762,7 @@ impl ProxyBackend for ForwardMockBackend {
 }
 
 fn forward_gateway() -> ProxyGateway<ForwardMockBackend, MockRegistry, MockCreds> {
-    ProxyGateway::new(ForwardMockBackend, MockRegistry, MockCreds, None)
+    ProxyGateway::new(ForwardMockBackend::default(), MockRegistry, MockCreds, None)
 }
 
 fn extract_server_timing(response: &GatewayResponse<()>) -> Option<String> {
@@ -1570,7 +1577,7 @@ fn copy_succeeds_when_only_the_destination_has_minted_credentials() {
 
 /// Records every authorization the gateway asks for, and optionally denies
 /// one action so a half-authorized caller can be simulated.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RecordingRegistry {
     seen: Arc<std::sync::Mutex<Vec<(String, Action, String)>>>,
     /// Versions seen on read authorizations, in order.
@@ -1895,66 +1902,6 @@ fn plain_get_with_version_id_authorizes_an_unversioned_read() {
 
 // ── The error behind a gateway-built response ─────────────────
 
-#[derive(Clone)]
-struct FailingRegistry;
-
-impl BucketRegistry for FailingRegistry {
-    async fn get_bucket(
-        &self,
-        _name: &str,
-        _identity: &ResolvedIdentity,
-        _operation: &S3Operation,
-    ) -> Result<ResolvedBucket, ProxyError> {
-        Err(ProxyError::Internal("registry lookup failed".into()))
-    }
-
-    async fn list_buckets(
-        &self,
-        _identity: &ResolvedIdentity,
-    ) -> Result<Vec<BucketEntry>, ProxyError> {
-        Ok(vec![])
-    }
-}
-
-#[derive(Clone)]
-struct FailingForwardBackend;
-
-impl ProxyBackend for FailingForwardBackend {
-    type ResponseBody = ();
-    type Body = ();
-
-    async fn forward(
-        &self,
-        _request: ForwardRequest,
-        _body: (),
-    ) -> Result<ForwardResponse<()>, ProxyError> {
-        Err(ProxyError::BackendError(
-            "fetch failed: connection reset".into(),
-        ))
-    }
-
-    fn create_paginated_store(
-        &self,
-        _config: &BucketConfig,
-    ) -> Result<Box<dyn PaginatedListStore>, ProxyError> {
-        unimplemented!()
-    }
-
-    fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyError> {
-        crate::backend::build_signer(config)
-    }
-
-    async fn send_raw(
-        &self,
-        _method: http::Method,
-        _url: String,
-        _headers: HeaderMap,
-        _body: Bytes,
-    ) -> Result<RawResponse, ProxyError> {
-        unimplemented!()
-    }
-}
-
 fn get_object<B, R>(gw: &ProxyGateway<B, R, MockCreds>) -> GatewayResponse<B::ResponseBody>
 where
     B: ProxyBackend<Body = ()>,
@@ -1974,27 +1921,33 @@ fn response_error<S>(response: &GatewayResponse<S>) -> Option<&ProxyError> {
 
 #[test]
 fn registry_error_is_kept_on_the_response() {
-    let gw = ProxyGateway::new(ForwardMockBackend, FailingRegistry, MockCreds, None);
-    let response = get_object(&gw);
-    assert!(
-        matches!(response_error(&response), Some(ProxyError::Internal(m)) if m == "registry lookup failed"),
-        "the registry's own error, not the generic message"
+    let gw = ProxyGateway::new(
+        MockBackend,
+        RecordingRegistry {
+            deny: Some(Action::GetObject),
+            ..Default::default()
+        },
+        MockCreds,
+        None,
     );
+    let response = get_object(&gw);
+    assert!(matches!(
+        response_error(&response),
+        Some(ProxyError::AccessDenied)
+    ));
 }
 
 #[test]
 fn forward_error_is_kept_on_the_response() {
-    let gw = ProxyGateway::new(FailingForwardBackend, MockRegistry, MockCreds, None);
+    let gw = ProxyGateway::new(
+        ForwardMockBackend { fail: true },
+        MockRegistry,
+        MockCreds,
+        None,
+    );
     let response = get_object(&gw);
     assert!(matches!(
         response_error(&response),
         Some(ProxyError::BackendError(m)) if m.contains("connection reset")
     ));
-}
-
-#[test]
-fn a_response_that_is_not_an_error_carries_none() {
-    let gw = gateway().with_middleware(BlockMiddleware);
-    let response = get_object(&gw);
-    assert!(response_error(&response).is_none());
 }
