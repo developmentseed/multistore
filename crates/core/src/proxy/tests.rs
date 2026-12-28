@@ -1089,8 +1089,19 @@ const COMPLETE: (&str, &str) = ("/test-bucket/key", "uploadId=u1");
 /// `sent_body`. Returns the status, the response XML and whether the backend
 /// was called.
 fn send_signed_post(
+    target: (&str, &str),
+    payload_hash: &str,
+    tamper: impl FnOnce(&mut HeaderMap),
+    sent_body: &'static str,
+) -> (u16, String, bool) {
+    send_signed_post_with(target, payload_hash, &[], tamper, sent_body)
+}
+
+/// Like [`send_signed_post`], with `extra` headers included in the signature.
+fn send_signed_post_with(
     (path, query): (&str, &str),
     payload_hash: &str,
+    extra: &[(&'static str, &str)],
     tamper: impl FnOnce(&mut HeaderMap),
     sent_body: &'static str,
 ) -> (u16, String, bool) {
@@ -1101,6 +1112,9 @@ fn send_signed_post(
     let gw = ProxyGateway::new(backend, MockRegistry, SignedCreds, None);
 
     let mut headers = HeaderMap::new();
+    for (name, value) in extra {
+        headers.insert(*name, value.parse().unwrap());
+    }
     let url = url::Url::parse(&format!("https://proxy.example.com{path}?{query}")).unwrap();
     crate::backend::request_signer::S3RequestSigner::new(
         CLIENT_KEY.into(),
@@ -1213,6 +1227,33 @@ fn unsigned_payload_body_is_not_hashed() {
         send_signed_post(DELETE, UNSIGNED_PAYLOAD, |_| {}, DELETE_A);
     assert_eq!(status, 200, "{xml}");
     assert!(backend_called);
+}
+
+/// With `UNSIGNED-PAYLOAD`, a signed digest header is what binds the key list to
+/// the signature. The backend gets a rebuilt body, so only the proxy can check it.
+#[test]
+fn batch_delete_body_is_checked_against_its_digest_headers() {
+    use base64::Engine;
+    use sha2::Digest;
+    let sha256 =
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(DELETE_A.as_bytes()));
+    for (name, digest) in [
+        ("content-md5", content_md5(DELETE_A.as_bytes())),
+        ("x-amz-checksum-sha256", sha256),
+    ] {
+        let signed = [(name, digest.as_str())];
+
+        let (status, xml, backend_called) =
+            send_signed_post_with(DELETE, UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_B);
+        assert_eq!(status, 400, "{name}: {xml}");
+        assert!(xml.contains("<Code>BadDigest</Code>"), "{name}: {xml}");
+        assert!(!backend_called, "{name}: reached the backend");
+
+        let (status, xml, backend_called) =
+            send_signed_post_with(DELETE, UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_A);
+        assert_eq!(status, 200, "{name}: {xml}");
+        assert!(backend_called, "{name}");
+    }
 }
 
 /// Backend that captures the headers forwarded to `send_raw`.

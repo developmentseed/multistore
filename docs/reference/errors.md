@@ -28,6 +28,7 @@ The proxy returns S3-compatible error responses in XML format:
 | NotImplemented | 501 | `NotImplemented` | Recognized but unsupported operation (e.g. cross-store `CopyObject`, `UploadPartCopy`, SSE-C or named-KMS-key writes) |
 | EntityTooLarge | 400 | `EntityTooLarge` | Upload `Content-Length` exceeds the configured maximum body size |
 | ContentSha256Mismatch | 400 | `XAmzContentSHA256Mismatch` | A batch-delete or multipart control request body doesn't match its `x-amz-content-sha256` header |
+| BadDigest | 400 | `BadDigest` | A batch-delete body doesn't match its `Content-MD5` or `x-amz-checksum-sha256` header |
 | BackendError | 503 | `ServiceUnavailable` | Backend object store is unreachable or returned an error |
 | PreconditionFailed | 412 | `PreconditionFailed` | Conditional request failed (If-Match, etc.) |
 | NotModified | 304 | `NotModified` | Conditional request — content not changed |

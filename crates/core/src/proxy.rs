@@ -1513,6 +1513,8 @@ where
     ) -> Result<ProxyResult, ProxyError> {
         use crate::api::delete;
 
+        check_body_digests(&pending.original_headers, &body)?;
+
         let config = &pending.bucket_config;
         let bucket = pending.operation.bucket().unwrap_or_default();
 
@@ -1814,6 +1816,29 @@ fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
     }
 }
 
+/// Check a batch-delete body against its `Content-MD5` and
+/// `x-amz-checksum-sha256` headers, when present.
+///
+/// The backend is sent a rebuilt body with its own digest, so it can't check
+/// these. For a request signed with `UNSIGNED-PAYLOAD` they are all that ties
+/// the key list to the signature. Not for multipart control requests: there
+/// `Content-MD5` is forwarded, and `x-amz-checksum-*` describes the object.
+///
+/// CRC checksums aren't checked: anyone can make a body that matches one, so
+/// they don't stop a swapped body.
+fn check_body_digests(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
+    let matches = |name: &str, digest: fn(&[u8]) -> String| {
+        headers
+            .get(name)
+            .is_none_or(|v| v.as_bytes() == digest(body).as_bytes())
+    };
+    if matches("content-md5", content_md5) && matches("x-amz-checksum-sha256", checksum_sha256) {
+        Ok(())
+    } else {
+        Err(ProxyError::BadDigest)
+    }
+}
+
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
     let xml = ErrorResponse::from_proxy_error(err, resource, request_id, debug).to_xml();
     ProxyResult::xml(err.status_code(), xml)
@@ -1890,6 +1915,13 @@ fn content_md5(body: &[u8]) -> String {
     use base64::Engine;
     use md5::{Digest, Md5};
     base64::engine::general_purpose::STANDARD.encode(Md5::digest(body))
+}
+
+/// Compute the base64-encoded SHA-256 of `body`, as in `x-amz-checksum-sha256`.
+fn checksum_sha256(body: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body))
 }
 
 #[cfg(test)]

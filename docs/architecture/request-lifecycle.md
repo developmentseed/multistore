@@ -151,7 +151,7 @@ Used for: **CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMul
 
 These operations need the request body — the XML body for `CompleteMultipartUpload`, or the key list for `DeleteObjects` (each key is authorized individually once the body arrives). When using `handle_request`, this is resolved internally — the gateway calls the `collect_body` closure provided by the runtime and returns the result as `GatewayResponse::Response`. Runtimes never see this variant.
 
-The client's signature covers the `x-amz-content-sha256` header, not the body itself. So before acting on the body, the gateway hashes it and refuses a mismatch with `400 XAmzContentSHA256Mismatch`. Requests signed with `UNSIGNED-PAYLOAD` skip this check, as in S3. Bodies that are streamed (`PutObject`, `UploadPart`) aren't checked, because their hash is only known once they have been forwarded.
+The client's signature covers the `x-amz-content-sha256` header, not the body itself. So before acting on the body, the gateway hashes it and refuses a mismatch with `400 XAmzContentSHA256Mismatch`. Requests signed with `UNSIGNED-PAYLOAD` skip this check, as in S3. A `DeleteObjects` body must also match its `Content-MD5` and `x-amz-checksum-sha256` headers when they are present (`400 BadDigest`), because the backend is sent a rebuilt body and can't check them. CRC and SHA-1 checksums on a batch delete aren't checked. Bodies that are streamed (`PutObject`, `UploadPart`) aren't checked, because their hash is only known once they have been forwarded.
 
 For lower-level control, `ProxyGateway::handle` returns the raw three-variant `HandlerAction`, and runtimes call `handle_with_body()` themselves.
 
