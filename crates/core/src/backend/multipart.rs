@@ -6,7 +6,7 @@
 //! headers must be signed (PutObject, the multipart operations), server-side
 //! copy, and batch delete.
 
-use crate::backend::request_signer::{header_value, S3RequestSigner};
+use crate::backend::request_signer::{header_value, S3RequestSigner, UNSIGNED_PAYLOAD};
 use crate::error::ProxyError;
 use crate::types::{BucketConfig, S3Operation};
 use http::{HeaderMap, Method};
@@ -64,8 +64,13 @@ pub fn build_backend_url(
 
     let mut key = String::new();
     if let Some(prefix) = &config.backend_prefix {
-        key.push_str(prefix.trim_end_matches('/'));
-        key.push('/');
+        // An empty prefix adds no slash, matching the presigned path: `/key`
+        // and `key` are different objects.
+        let prefix = prefix.trim_end_matches('/');
+        if !prefix.is_empty() {
+            key.push_str(prefix);
+            key.push('/');
+        }
     }
     key.push_str(operation.key());
     let key = percent_encoding::utf8_percent_encode(&key, S3_PATH_ENCODE_SET).to_string();
@@ -143,6 +148,14 @@ pub(crate) fn sign_s3_request(
             host.to_string()
         };
         headers.insert("host", header_value("host", &host_header)?);
+        // Nothing is signed, but a backend may still check the body against
+        // the hash, and needs the sentinel to de-chunk it.
+        if payload_hash != UNSIGNED_PAYLOAD {
+            headers.insert(
+                "x-amz-content-sha256",
+                header_value("x-amz-content-sha256", payload_hash)?,
+            );
+        }
     }
 
     Ok(())
@@ -333,5 +346,40 @@ mod tests {
             build_backend_url(&config, &op).unwrap(),
             "https://s3.eu-west-1.amazonaws.com/my-backend-bucket/a.txt"
         );
+    }
+
+    /// Presigned reads add no slash for an empty prefix, so a write that did
+    /// would store the object where no read finds it.
+    #[test]
+    fn empty_backend_prefix_adds_no_slash() {
+        let op = S3Operation::PutObject {
+            bucket: "test".into(),
+            key: "a.txt".into(),
+        };
+        for (prefix, path) in [("", "a.txt"), ("/", "a.txt"), ("v2/", "v2/a.txt")] {
+            let mut config = test_bucket_config();
+            config.backend_prefix = Some(prefix.into());
+            assert_eq!(
+                build_backend_url(&config, &op).unwrap(),
+                format!("https://s3.us-east-1.amazonaws.com/my-backend-bucket/{path}"),
+                "prefix {prefix:?}"
+            );
+        }
+    }
+
+    /// Without credentials there is no signature, but a backend may still check
+    /// the body against the hash.
+    #[test]
+    fn unsigned_requests_keep_the_payload_hash() {
+        let sent = |hash: &str| {
+            let mut headers = HeaderMap::new();
+            let url = "https://s3.us-east-1.amazonaws.com/b/k";
+            let config = test_bucket_config();
+            sign_s3_request(&Method::PUT, url, &mut headers, &config, hash).unwrap();
+            assert!(!headers.contains_key("authorization"));
+            headers.remove("x-amz-content-sha256")
+        };
+        assert_eq!(sent("abc123").unwrap(), "abc123");
+        assert_eq!(sent(UNSIGNED_PAYLOAD), None);
     }
 }

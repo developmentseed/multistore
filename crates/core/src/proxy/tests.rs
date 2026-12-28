@@ -469,6 +469,45 @@ fn multipart_preconditions_go_only_with_the_completion() {
     assert!(!has(Method::PUT, "partNumber=1&uploadId=u1"));
 }
 
+/// Runtimes send no body with a `DELETE`. A forwarded `Content-Length` would
+/// make the backend read the next request on a reused connection as the body.
+#[test]
+fn abort_multipart_drops_the_clients_content_length() {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-length", "50".parse().unwrap());
+    let has = |method, query| {
+        resolve_forward(method, "/test-bucket/key", Some(query), &headers)
+            .headers
+            .contains_key("content-length")
+    };
+    assert!(!has(Method::DELETE, "uploadId=u1"));
+    assert!(has(Method::POST, "uploadId=u1"));
+}
+
+/// Only uploads can be `aws-chunked`. On a control request a streaming sentinel
+/// is no hash for the backend to check the body against.
+#[test]
+fn multipart_control_requests_with_a_streaming_sentinel_are_rejected() {
+    for sentinel in [
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-content-sha256", sentinel.parse().unwrap());
+        for (method, query) in [
+            (Method::POST, "uploads"),
+            (Method::POST, "uploadId=u1"),
+            (Method::DELETE, "uploadId=u1"),
+        ] {
+            let path = "/test-bucket/key";
+            match run(gateway().resolve_request(method, path, Some(query), &headers, None)) {
+                HandlerAction::Response(r) => assert_eq!(r.status, 400, "{sentinel} {query}"),
+                _ => panic!("{sentinel} {query} was forwarded"),
+            }
+        }
+    }
+}
+
 // -- Max upload size (EntityTooLarge) ------------------------------------
 
 #[test]

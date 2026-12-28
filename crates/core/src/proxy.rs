@@ -1109,6 +1109,13 @@ where
                     {
                         return Ok(HandlerAction::Forward(fwd));
                     }
+                } else if crate::aws_chunked::streaming_upload(original_headers).is_some() {
+                    // A sentinel isn't a hash the backend can check a control
+                    // request's body against, and only uploads are de-chunked.
+                    return Err(ProxyError::InvalidRequest(
+                        "aws-chunked bodies are not supported on multipart control requests"
+                            .to_string(),
+                    ));
                 }
                 let unsigned = match operation {
                     S3Operation::CompleteMultipartUpload { .. } => PRECONDITION_HEADERS,
@@ -1278,7 +1285,8 @@ where
     ///
     /// Client headers matching `signs` are forwarded and signed. Those in
     /// `unsigned` are forwarded only, and so is `Content-Length`: the transfer
-    /// framing is the runtime's to manage, so signing it risks a mismatch.
+    /// framing is the runtime's to manage, so signing it risks a mismatch. A
+    /// `DELETE` is sent without a body, so its `Content-Length` is dropped.
     #[allow(clippy::too_many_arguments)]
     fn build_streaming_forward(
         &self,
@@ -1312,6 +1320,11 @@ where
             if let Some(v) = original_headers.get(*name) {
                 headers.insert(*name, v.clone());
             }
+        }
+        // Runtimes send no body with a DELETE. Declaring a length anyway makes
+        // the backend read the next request on the connection as that body.
+        if method == Method::DELETE {
+            headers.remove(http::header::CONTENT_LENGTH);
         }
         headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
