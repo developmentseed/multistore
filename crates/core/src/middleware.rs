@@ -268,6 +268,7 @@ mod tests {
                 status: 429,
                 headers: HeaderMap::new(),
                 body: ProxyResponseBody::Empty,
+                error: None,
             }))
         }
     }
@@ -293,6 +294,7 @@ mod tests {
                     status: 200,
                     headers: HeaderMap::new(),
                     body: ProxyResponseBody::Empty,
+                    error: None,
                 }))
             })
         }

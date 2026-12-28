@@ -30,8 +30,8 @@ enum SigMode {
 /// Resolve the identity of an incoming request.
 ///
 /// Authenticates SigV4 requests signed via the `Authorization` header or via a
-/// presigned URL (query-string auth). Unsigned requests resolve to
-/// [`ResolvedIdentity::Anonymous`].
+/// presigned URL (query-string auth). A request carrying both is refused.
+/// Unsigned requests resolve to [`ResolvedIdentity::Anonymous`].
 pub async fn resolve_identity<C: CredentialRegistry>(
     method: &http::Method,
     uri_path: &str,
@@ -44,6 +44,18 @@ pub async fn resolve_identity<C: CredentialRegistry>(
     // The tail below (resolve → verify → Authenticated) is mode-agnostic.
     let mode = if let Some(auth_header) = headers.get("authorization").and_then(|v| v.to_str().ok())
     {
+        // A holder of a presigned URL can move its signature into the header:
+        // both forms sign the same text. Header auth doesn't check the URL's
+        // validity window, so accepting both would let the header lift it. The
+        // holder can't drop `X-Amz-Algorithm` to get past this, because it is
+        // signed.
+        if is_presigned(query_string) {
+            return Err(ProxyError::InvalidRequest(
+                "only one auth mechanism allowed: use either the Authorization header or \
+                 presigned query parameters"
+                    .into(),
+            ));
+        }
         // For streaming uploads the payload hash is the UNSIGNED-PAYLOAD or
         // STREAMING-AWS4-HMAC-SHA256-PAYLOAD sentinel — both are valid
         // canonical-request inputs per the SigV4 spec.
