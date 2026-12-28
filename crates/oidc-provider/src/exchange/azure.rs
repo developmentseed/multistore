@@ -5,7 +5,7 @@
 
 use crate::{BackendCredentials, HttpExchange, OidcProviderError};
 
-use super::CredentialExchange;
+use super::{error_document, CredentialExchange};
 
 /// Configuration for exchanging a JWT for Azure credentials.
 ///
@@ -67,16 +67,8 @@ fn parse_azure_token_response(json: &str) -> Result<BackendCredentials, OidcProv
         OidcProviderError::ExchangeError(format!("invalid Azure token response: {e}"))
     })?;
 
-    // An OAuth error document is Azure AD rejecting the exchange, like an AWS
-    // STS error: not an unreadable reply.
-    if let Some(err) = parsed.get("error") {
-        return Err(OidcProviderError::StsError {
-            code: err.as_str().unwrap_or("unknown_error").to_string(),
-            message: parsed["error_description"]
-                .as_str()
-                .unwrap_or("unknown error")
-                .to_string(),
-        });
+    if let Some(err) = error_document(&parsed) {
+        return Err(err);
     }
 
     let access_token = parsed["access_token"]
@@ -115,6 +107,14 @@ mod tests {
         let creds = parse_azure_token_response(json).unwrap();
         assert_eq!(creds.session_token, "eyJ0eXAiOiJKV1Q...");
         assert!(creds.expiration > chrono::Utc::now());
+    }
+
+    #[test]
+    fn transient_error_stays_retryable() {
+        let json = r#"{"error": "temporarily_unavailable", "error_description": "try again"}"#;
+        let err = parse_azure_token_response(json).unwrap_err();
+        let proxy_err: multistore::error::ProxyError = err.into();
+        assert_eq!(proxy_err.status_code(), 503, "{proxy_err}");
     }
 
     #[test]

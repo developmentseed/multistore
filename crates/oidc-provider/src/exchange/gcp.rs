@@ -7,7 +7,7 @@
 
 use crate::{BackendCredentials, HttpExchange, OidcProviderError};
 
-use super::CredentialExchange;
+use super::{error_document, CredentialExchange};
 
 /// Configuration for exchanging a JWT for GCP credentials.
 ///
@@ -103,16 +103,8 @@ fn parse_sts_token_response(json: &str) -> Result<String, OidcProviderError> {
     let parsed: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| OidcProviderError::ExchangeError(format!("invalid GCP STS response: {e}")))?;
 
-    // An OAuth error document is GCP STS rejecting the exchange, like an AWS
-    // STS error: not an unreadable reply.
-    if let Some(err) = parsed.get("error") {
-        return Err(OidcProviderError::StsError {
-            code: err.as_str().unwrap_or("unknown_error").to_string(),
-            message: parsed["error_description"]
-                .as_str()
-                .unwrap_or("unknown error")
-                .to_string(),
-        });
+    if let Some(err) = error_document(&parsed) {
+        return Err(err);
     }
 
     parsed["access_token"]
@@ -131,16 +123,8 @@ fn parse_generate_access_token_response(
         OidcProviderError::ExchangeError(format!("invalid generateAccessToken response: {e}"))
     })?;
 
-    // A Google API error document (`{"error": {"status", "message"}}`) is IAM
-    // refusing to impersonate the service account.
-    if let Some(err) = parsed.get("error") {
-        return Err(OidcProviderError::StsError {
-            code: err["status"].as_str().unwrap_or("UNKNOWN").to_string(),
-            message: err["message"]
-                .as_str()
-                .unwrap_or("unknown error")
-                .to_string(),
-        });
+    if let Some(err) = error_document(&parsed) {
+        return Err(err);
     }
 
     let access_token = parsed["accessToken"]
@@ -199,6 +183,30 @@ mod tests {
         );
         let proxy_err: multistore::error::ProxyError = err.into();
         assert_eq!(proxy_err.status_code(), 502);
+    }
+
+    #[test]
+    fn transient_errors_stay_retryable() {
+        let iam = r#"{"error": {"code": 503, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}"#;
+        let sts = r#"{"error": "temporarily_unavailable", "error_description": "try again"}"#;
+        for err in [
+            parse_generate_access_token_response(iam).unwrap_err(),
+            parse_sts_token_response(sts).unwrap_err(),
+        ] {
+            let proxy_err: multistore::error::ProxyError = err.into();
+            assert_eq!(proxy_err.status_code(), 503, "{proxy_err}");
+        }
+    }
+
+    #[test]
+    fn parse_sts_error_object_keeps_its_detail() {
+        let json = r#"{"error": {"code": 403, "message": "Security Token Service API is disabled", "status": "PERMISSION_DENIED"}}"#;
+        let err = parse_sts_token_response(json).unwrap_err();
+        assert!(
+            matches!(&err, OidcProviderError::StsError { code, message }
+                if code == "PERMISSION_DENIED" && message.contains("API is disabled")),
+            "{err}"
+        );
     }
 
     #[test]
