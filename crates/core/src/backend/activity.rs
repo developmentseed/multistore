@@ -103,9 +103,44 @@ pub fn error_code_from_xml(body: &[u8]) -> Option<String> {
     valid.then(|| code.to_string())
 }
 
+/// Whether `body` is an S3 `<Error>` document. S3 can answer a copy or a
+/// multipart completion 200 and only then fail, so the status alone does not
+/// tell. Per-key errors inside another document (a `DeleteResult`) don't count.
+pub(crate) fn is_error_document(body: &[u8]) -> bool {
+    let body = body.trim_ascii_start();
+    let root = match body.strip_prefix(b"<?xml") {
+        Some(rest) => match rest.windows(2).position(|w| w == b"?>") {
+            // S3 pads a slow response with whitespace after the declaration.
+            Some(end) => rest[end + 2..].trim_ascii_start(),
+            None => return false,
+        },
+        None => body,
+    };
+    root.starts_with(b"<Error>") || root.starts_with(b"<Error ")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::error_code_from_xml;
+    use super::{error_code_from_xml, is_error_document};
+
+    #[test]
+    fn only_an_error_root_is_an_error_document() {
+        for yes in [
+            "<Error><Code>A</Code></Error>",
+            "<?xml version=\"1.0\"?>\n  \n<Error><Code>A</Code></Error>",
+            " <Error xmlns=\"x\"><Code>A</Code></Error>",
+        ] {
+            assert!(is_error_document(yes.as_bytes()), "{yes:?}");
+        }
+        for no in [
+            "",
+            "<?xml version",
+            "<CopyObjectResult/>",
+            "<DeleteResult><Error><Code>AccessDenied</Code></Error></DeleteResult>",
+        ] {
+            assert!(!is_error_document(no.as_bytes()), "{no:?}");
+        }
+    }
 
     #[test]
     fn reads_the_code_of_an_error_body() {

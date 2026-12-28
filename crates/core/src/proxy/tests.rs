@@ -2051,6 +2051,8 @@ enum Answer {
     Ok,
     /// S3 answers 403 `AccessDenied`.
     Denied,
+    /// S3 answers a buffered call 200, then fails: the error is in the body.
+    FailedAfter200,
     /// No response at all: a DNS or connection failure.
     Unreachable,
 }
@@ -2059,6 +2061,7 @@ enum Answer {
 struct FactsBackend(Answer);
 
 const DENIED_XML: &str = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>";
+const FAILED_XML: &str = "<?xml version=\"1.0\"?>\n \n<Error><Code>InternalError</Code></Error>";
 
 #[async_trait::async_trait]
 impl PaginatedListStore for FactsBackend {
@@ -2069,7 +2072,7 @@ impl PaginatedListStore for FactsBackend {
     ) -> object_store::Result<object_store::list::PaginatedListResult> {
         use object_store::client::{HttpError, HttpErrorKind};
         match self.0 {
-            Answer::Ok => Ok(object_store::list::PaginatedListResult {
+            Answer::Ok | Answer::FailedAfter200 => Ok(object_store::list::PaginatedListResult {
                 result: object_store::ListResult {
                     common_prefixes: vec![],
                     objects: vec![],
@@ -2104,7 +2107,7 @@ impl ProxyBackend for FactsBackend {
         let mut headers = HeaderMap::new();
         headers.insert("etag", "\"e\"".parse().unwrap());
         match self.0 {
-            Answer::Ok => Ok(ForwardResponse {
+            Answer::Ok | Answer::FailedAfter200 => Ok(ForwardResponse {
                 status: 200,
                 headers,
                 body: (),
@@ -2143,6 +2146,7 @@ impl ProxyBackend for FactsBackend {
         let (status, body) = match self.0 {
             Answer::Ok => (200, "<DeleteResult></DeleteResult>"),
             Answer::Denied => (403, DENIED_XML),
+            Answer::FailedAfter200 => (200, FAILED_XML),
             Answer::Unreachable => return Err(ProxyError::BackendError("dns".into())),
         };
         Ok(RawResponse {
@@ -2305,6 +2309,33 @@ fn a_relayed_error_reports_the_backends_own_code() {
         "",
     );
     assert_eq!(copy.error_code.as_deref(), Some("AccessDenied"));
+}
+
+#[test]
+fn an_error_inside_a_200_reports_its_code() {
+    let f = facts(
+        Answer::FailedAfter200,
+        Method::PUT,
+        "/bkt/k",
+        None,
+        Some("/src/k"),
+        "",
+    );
+    assert_eq!(
+        (f.status, f.error_code.as_deref()),
+        (200, Some("InternalError"))
+    );
+    // A batch delete's per-key errors are results, not a failed request.
+    let all_denied = "<Delete><Object><Key>denied</Key></Object></Delete>";
+    let f = facts(
+        Answer::Ok,
+        Method::POST,
+        "/bkt",
+        Some("delete"),
+        None,
+        all_denied,
+    );
+    assert_eq!((f.status, f.error_code), (200, None));
 }
 
 #[test]

@@ -54,7 +54,9 @@ use crate::api::request::{self, HostStyle};
 use crate::api::response::{BucketList, ErrorResponse, ListAllMyBucketsResult};
 use crate::auth;
 use crate::auth::TemporaryCredentialResolver;
-use crate::backend::activity::{error_code_from_xml, object_store_answered, BackendActivity};
+use crate::backend::activity::{
+    error_code_from_xml, is_error_document, object_store_answered, BackendActivity,
+};
 use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET};
 use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
@@ -638,11 +640,14 @@ where
         let (response_headers, error_code) = match &response {
             GatewayResponse::Forward(r) => (&r.headers, r.error_code.clone()),
             // Every error the gateway builds, and every backend error it
-            // buffers, is already here as XML.
+            // buffers, is already here as XML. A copy or multipart completion
+            // can carry one under a 200.
             GatewayResponse::Response(r) => (
                 &r.headers,
                 match &r.body {
-                    ProxyResponseBody::Bytes(b) if status >= 400 => error_code_from_xml(b),
+                    ProxyResponseBody::Bytes(b) if status >= 400 || is_error_document(b) => {
+                        error_code_from_xml(b)
+                    }
                     _ => None,
                 },
             ),

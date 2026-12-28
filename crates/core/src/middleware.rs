@@ -47,6 +47,10 @@ pub struct CompletedRequest<'a> {
     /// listed, multipart, copied or batch-deleted. `false` for a request the
     /// gateway refused, and for one that got no response (a DNS or connection
     /// failure, or a timeout).
+    ///
+    /// Also `false` when a response broke off while the gateway or the runtime
+    /// was buffering it, so `false` does not prove that a write or delete had
+    /// no effect.
     pub reached_backend: bool,
     /// Time from sending the first backend request to the response of the last
     /// one. `None` when no backend answered. For a call whose response the
@@ -57,7 +61,9 @@ pub struct CompletedRequest<'a> {
     pub response_headers: &'a HeaderMap,
     /// The S3 error code of an error response, for example `NoSuchKey`: the
     /// backend's own code when its response is relayed, otherwise the
-    /// gateway's. `None` on success and for a relayed `HEAD`, and when the
+    /// gateway's. A copy or multipart completion that S3 answers 200 and then
+    /// fails has a code too, so check this as well as `status`.
+    /// `None` on success and for a relayed `HEAD`, and when the
     /// runtime does not report it (see
     /// [`ForwardResponse::error_code`](crate::backend::ForwardResponse)).
     pub error_code: Option<&'a str>,
