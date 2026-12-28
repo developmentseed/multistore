@@ -1,8 +1,7 @@
 //! What one request did at its backend, collected for `after_dispatch`.
 //!
 //! The gateway talks to a backend from several places: the forwarded path, the
-//! paginated list, and the raw signed calls behind multipart, copy and batch
-//! delete. Each notes its calls on the request's [`BackendActivity`], so
+//! paginated list, and the raw signed calls behind copy and batch delete. Each notes its calls on the request's [`BackendActivity`], so
 //! [`CompletedRequest`](crate::middleware::CompletedRequest) can report them
 //! the same way whichever path ran.
 

@@ -320,26 +320,222 @@ fn custom_user_agent_is_used_in_forward() {
 }
 
 #[test]
-fn multipart_needs_body_then_includes_user_agent() {
-    run(async {
-        let gw = gateway();
-        let headers = HeaderMap::new();
-        let action = gw
-            .resolve_request(
-                Method::POST,
-                "/test-bucket/key.txt",
-                Some("uploads"),
-                &headers,
-                None,
-            )
-            .await;
+fn multipart_forward_includes_user_agent() {
+    let headers = HeaderMap::new();
+    let fwd = resolve_forward(
+        Method::POST,
+        "/test-bucket/key.txt",
+        Some("uploads"),
+        &headers,
+    );
+    let ua = fwd.headers.get(http::header::USER_AGENT).unwrap();
+    assert!(ua.to_str().unwrap().starts_with("multistore/"));
+}
 
-        // CreateMultipartUpload should return NeedsBody
+/// Resolve a request that must be forwarded.
+fn resolve_forward(
+    method: Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> ForwardRequest {
+    match run(gateway().resolve_request(method, path, query, headers, None)) {
+        HandlerAction::Forward(fwd) => fwd,
+        other => panic!("expected Forward, got {:?}", std::mem::discriminant(&other)),
+    }
+}
+
+/// The names in a forwarded request's `SignedHeaders`.
+fn signed_headers(fwd: &ForwardRequest) -> Vec<&str> {
+    let auth = fwd.headers["authorization"].to_str().unwrap();
+    let names = auth.split("SignedHeaders=").nth(1).unwrap();
+    names.split(',').next().unwrap().split(';').collect()
+}
+
+// -- Payload hash handed to the backend -----------------------------------
+
+const MULTIPART_WRITES: [(Method, &str); 4] = [
+    (Method::PUT, "partNumber=1&uploadId=u1"),
+    (Method::POST, "uploads"),
+    (Method::POST, "uploadId=u1"),
+    (Method::DELETE, "uploadId=u1"),
+];
+
+/// The backend compares the body with the hash the client signed, so a swapped
+/// body is refused without the proxy reading it.
+#[test]
+fn streamed_writes_are_signed_with_the_clients_payload_hash() {
+    let hash = hash_payload(b"hello");
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-content-sha256", hash.parse().unwrap());
+
+    let put = (Method::PUT, None);
+    let multipart = MULTIPART_WRITES.map(|(m, q)| (m, Some(q)));
+    for (method, query) in std::iter::once(put).chain(multipart) {
+        let fwd = resolve_forward(method.clone(), "/test-bucket/key", query, &headers);
+        assert_eq!(fwd.method, method, "{query:?}");
+        assert_eq!(fwd.headers["x-amz-content-sha256"], hash, "{query:?}");
         assert!(
-            matches!(action, HandlerAction::NeedsBody(_)),
-            "CreateMultipartUpload should return NeedsBody"
+            signed_headers(&fwd).contains(&"x-amz-content-sha256"),
+            "{method} {query:?}"
         );
-    });
+    }
+}
+
+#[test]
+fn streamed_writes_without_a_payload_hash_stay_unsigned() {
+    let mut opted_out = HeaderMap::new();
+    opted_out.insert("x-amz-content-sha256", UNSIGNED_PAYLOAD.parse().unwrap());
+    for headers in [HeaderMap::new(), opted_out] {
+        for (method, query) in MULTIPART_WRITES {
+            let fwd = resolve_forward(method, "/test-bucket/key", Some(query), &headers);
+            assert_eq!(fwd.headers["x-amz-content-sha256"], UNSIGNED_PAYLOAD);
+        }
+        // With nothing for the backend to check, PutObject stays presigned.
+        let fwd = resolve_forward(Method::PUT, "/test-bucket/key", None, &headers);
+        assert!(!fwd.headers.contains_key("authorization"));
+        assert!(fwd.url.query().unwrap().contains("X-Amz-Signature="));
+    }
+}
+
+/// Entity headers and preconditions must survive the move off the presigned
+/// path. They stay unsigned, as they are there, so a runtime that rewrites one
+/// can't break the signature. `x-amz-*` headers must be signed.
+#[test]
+fn signed_put_forwards_entity_and_checksum_headers() {
+    let entity = [
+        ("content-disposition", "attachment"),
+        ("content-encoding", "gzip"),
+        ("content-language", "en"),
+        ("cache-control", "max-age=60"),
+        ("expires", "Thu, 01 Dec 2033 16:00:00 GMT"),
+        ("if-match", "\"abc\""),
+        ("if-none-match", "*"),
+        ("content-length", "5"),
+    ];
+    let signed = [
+        ("content-type", "text/plain"),
+        ("content-md5", "XUFAKrxLKna5cZ2REBfFkg=="),
+        ("x-amz-checksum-crc32", "NhCmhg=="),
+        ("x-amz-sdk-checksum-algorithm", "CRC32"),
+    ];
+    let mut headers = HeaderMap::new();
+    for (name, value) in entity.iter().chain(&signed) {
+        headers.insert(*name, value.parse().unwrap());
+    }
+    headers.insert(
+        "x-amz-content-sha256",
+        hash_payload(b"hello").parse().unwrap(),
+    );
+
+    let fwd = resolve_forward(Method::PUT, "/test-bucket/key", None, &headers);
+    for (name, value) in entity {
+        assert_eq!(fwd.headers[name], value);
+        assert!(!signed_headers(&fwd).contains(&name), "{name} is signed");
+    }
+    for (name, value) in signed {
+        assert_eq!(fwd.headers[name], value);
+        assert!(signed_headers(&fwd).contains(&name), "{name} is unsigned");
+    }
+}
+
+/// The re-sign is S3 SigV4, so other backends keep their own presigned URLs.
+#[test]
+fn put_to_a_non_s3_backend_is_not_resigned() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-amz-content-sha256",
+        hash_payload(b"hello").parse().unwrap(),
+    );
+    let action =
+        run(gateway().resolve_request(Method::PUT, "/azure-bucket/key", None, &headers, None));
+    if let HandlerAction::Forward(fwd) = action {
+        assert!(!fwd.headers.contains_key("authorization"));
+    }
+}
+
+/// Reads drop a leading slash from `backend_prefix`, so a write that kept it
+/// would store the object where no read finds it.
+#[test]
+fn signed_put_and_get_address_the_same_key_for_a_slashed_prefix() {
+    let hash = hash_payload(b"hello");
+    let headers = HeaderMap::new();
+    let op = S3Operation::PutObject {
+        bucket: "test-bucket".into(),
+        key: "a.txt".into(),
+    };
+    for prefix in ["", "/", "v2", "v2/", "/v2", "/v2/"] {
+        let mut config = test_bucket_config("test-bucket");
+        config.backend_prefix = Some(prefix.into());
+        let gw = gateway();
+        let get = run(gw.build_forward(Method::GET, &config, "a.txt", &headers, &[], "r")).unwrap();
+        let put = gw
+            .build_streaming_forward(
+                &config,
+                &op,
+                &hash,
+                is_plain_write_header,
+                &[],
+                &headers,
+                "r",
+            )
+            .unwrap();
+        assert_eq!(put.url.path(), get.url.path(), "prefix {prefix:?}");
+    }
+}
+
+/// Preconditions apply to the request that creates the object, not to parts:
+/// a backend may refuse them there.
+#[test]
+fn multipart_preconditions_go_only_with_the_completion() {
+    let mut headers = HeaderMap::new();
+    headers.insert("if-none-match", "*".parse().unwrap());
+    let has = |method, query| {
+        resolve_forward(method, "/test-bucket/key", Some(query), &headers)
+            .headers
+            .contains_key("if-none-match")
+    };
+    assert!(has(Method::POST, "uploadId=u1"));
+    assert!(!has(Method::PUT, "partNumber=1&uploadId=u1"));
+}
+
+/// Runtimes send no body with a `DELETE`. A forwarded `Content-Length` would
+/// make the backend read the next request on a reused connection as the body.
+#[test]
+fn abort_multipart_drops_the_clients_content_length() {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-length", "50".parse().unwrap());
+    let has = |method, query| {
+        resolve_forward(method, "/test-bucket/key", Some(query), &headers)
+            .headers
+            .contains_key("content-length")
+    };
+    assert!(!has(Method::DELETE, "uploadId=u1"));
+    assert!(has(Method::POST, "uploadId=u1"));
+}
+
+/// Only uploads can be `aws-chunked`. On a control request a streaming sentinel
+/// is no hash for the backend to check the body against.
+#[test]
+fn multipart_control_requests_with_a_streaming_sentinel_are_rejected() {
+    for sentinel in [
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-content-sha256", sentinel.parse().unwrap());
+        for (method, query) in [
+            (Method::POST, "uploads"),
+            (Method::POST, "uploadId=u1"),
+            (Method::DELETE, "uploadId=u1"),
+        ] {
+            let path = "/test-bucket/key";
+            match run(gateway().resolve_request(method, path, Some(query), &headers, None)) {
+                HandlerAction::Response(r) => assert_eq!(r.status, 400, "{sentinel} {query}"),
+                _ => panic!("{sentinel} {query} was forwarded"),
+            }
+        }
+    }
 }
 
 // -- Max upload size (EntityTooLarge) ------------------------------------
@@ -658,8 +854,8 @@ fn upload_part_plain_streams_unsigned_preserving_checksum() {
 }
 
 /// The eager-collect classifier must match exactly the operations that
-/// resolve to `NeedsBody` — multipart control ops and batch delete — and
-/// must exclude the zero-copy streaming/read ops.
+/// resolve to `NeedsBody` — only batch delete — and must exclude the zero-copy
+/// streaming/read ops.
 #[test]
 fn op_needs_buffered_body_matches_needsbody_ops() {
     let gw = gateway();
@@ -668,21 +864,18 @@ fn op_needs_buffered_body_matches_needsbody_ops() {
         gw.op_needs_buffered_body(&RequestInfo::new(m, path, q, &h, None))
     };
 
-    // Multipart control ops + batch delete buffer their (small) body.
-    assert!(buffered(&Method::POST, "/test-bucket/key", Some("uploads")));
-    assert!(buffered(
-        &Method::POST,
-        "/test-bucket/key",
-        Some("uploadId=abc")
-    ));
-    assert!(buffered(
-        &Method::DELETE,
-        "/test-bucket/key",
-        Some("uploadId=abc")
-    ));
+    // Batch delete buffers its (small) body.
     assert!(buffered(&Method::POST, "/test-bucket", Some("delete")));
 
-    // Streamed / read ops never buffer.
+    // Everything else streams.
+    assert!(!buffered(
+        &Method::POST,
+        "/test-bucket/key",
+        Some("uploads")
+    ));
+    for method in [Method::POST, Method::DELETE] {
+        assert!(!buffered(&method, "/test-bucket/key", Some("uploadId=abc")));
+    }
     assert!(!buffered(&Method::PUT, "/test-bucket/key", None));
     assert!(!buffered(
         &Method::PUT,
@@ -1090,25 +1283,20 @@ impl CredentialRegistry for SignedCreds {
     }
 }
 
-const DELETE: (&str, &str) = ("/test-bucket", "delete");
-const COMPLETE: (&str, &str) = ("/test-bucket/key", "uploadId=u1");
-
-/// Send a client-signed POST through the whole gateway: sign it over
+/// Send a client-signed batch delete through the whole gateway: sign it over
 /// `payload_hash`, let `tamper` edit the signed headers, then deliver
 /// `sent_body`. Returns the status, the response XML and whether the backend
 /// was called.
-fn send_signed_post(
-    target: (&str, &str),
+fn send_signed_delete(
     payload_hash: &str,
     tamper: impl FnOnce(&mut HeaderMap),
     sent_body: &'static str,
 ) -> (u16, String, bool) {
-    send_signed_post_with(target, payload_hash, &[], tamper, sent_body)
+    send_signed_delete_with(payload_hash, &[], tamper, sent_body)
 }
 
-/// Like [`send_signed_post`], with `extra` headers included in the signature.
-fn send_signed_post_with(
-    (path, query): (&str, &str),
+/// Like [`send_signed_delete`], with `extra` headers included in the signature.
+fn send_signed_delete_with(
     payload_hash: &str,
     extra: &[(&'static str, &str)],
     tamper: impl FnOnce(&mut HeaderMap),
@@ -1124,6 +1312,7 @@ fn send_signed_post_with(
     for (name, value) in extra {
         headers.insert(*name, value.parse().unwrap());
     }
+    let (path, query) = ("/test-bucket", "delete");
     let url = url::Url::parse(&format!("https://proxy.example.com{path}?{query}")).unwrap();
     crate::backend::request_signer::S3RequestSigner::new(
         CLIENT_KEY.into(),
@@ -1152,43 +1341,29 @@ fn send_signed_post_with(
 
 const DELETE_A: &str = "<Delete><Object><Key>allowed/a.txt</Key></Object></Delete>";
 const DELETE_B: &str = "<Delete><Object><Key>allowed/b.txt</Key></Object></Delete>";
-const COMPLETE_A: &str = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a\"</ETag></Part></CompleteMultipartUpload>";
-const COMPLETE_B: &str = "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>\"b\"</ETag></Part></CompleteMultipartUpload>";
 
 /// A captured signed request must not be replayable with another body: the
 /// signature covers the hash, so only comparing the hash catches the swap.
 #[test]
 fn buffered_body_that_does_not_match_its_signed_hash_is_rejected() {
-    for (target, signed, sent) in [
-        (DELETE, DELETE_A, DELETE_B),
-        (DELETE, DELETE_A, ""),
-        (COMPLETE, COMPLETE_A, COMPLETE_B),
-        (COMPLETE, COMPLETE_A, ""),
-    ] {
+    for sent in [DELETE_B, ""] {
         let (status, xml, backend_called) =
-            send_signed_post(target, &hash_payload(signed.as_bytes()), |_| {}, sent);
-        assert_eq!(status, 400, "{target:?} {sent:?}: {xml}");
+            send_signed_delete(&hash_payload(DELETE_A.as_bytes()), |_| {}, sent);
+        assert_eq!(status, 400, "{sent:?}: {xml}");
         assert!(
             xml.contains("<Code>XAmzContentSHA256Mismatch</Code>"),
-            "{target:?} {sent:?}: {xml}"
+            "{sent:?}: {xml}"
         );
-        assert!(!backend_called, "{target:?} {sent:?} reached the backend");
+        assert!(!backend_called, "{sent:?} reached the backend");
     }
 }
 
 #[test]
 fn buffered_body_that_matches_its_signed_hash_is_accepted() {
-    for (target, body) in [
-        (DELETE, DELETE_A),
-        (COMPLETE, COMPLETE_A),
-        // CreateMultipartUpload is signed over the hash of an empty body.
-        (("/test-bucket/key", "uploads"), ""),
-    ] {
-        let (status, xml, backend_called) =
-            send_signed_post(target, &hash_payload(body.as_bytes()), |_| {}, body);
-        assert_eq!(status, 200, "{target:?}: {xml}");
-        assert!(backend_called, "{target:?}");
-    }
+    let (status, xml, backend_called) =
+        send_signed_delete(&hash_payload(DELETE_A.as_bytes()), |_| {}, DELETE_A);
+    assert_eq!(status, 200, "{xml}");
+    assert!(backend_called);
 }
 
 /// Streaming sentinels sign no whole-body hash, and nothing here checks chunk
@@ -1199,11 +1374,9 @@ fn buffered_body_with_a_streaming_sentinel_is_rejected() {
         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
     ] {
-        for (target, body) in [(DELETE, DELETE_A), (COMPLETE, COMPLETE_A)] {
-            let (status, xml, backend_called) = send_signed_post(target, sentinel, |_| {}, body);
-            assert_eq!(status, 400, "{sentinel} {target:?}: {xml}");
-            assert!(!backend_called, "{sentinel} {target:?} reached the backend");
-        }
+        let (status, xml, backend_called) = send_signed_delete(sentinel, |_| {}, DELETE_A);
+        assert_eq!(status, 400, "{sentinel}: {xml}");
+        assert!(!backend_called, "{sentinel} reached the backend");
     }
 }
 
@@ -1220,8 +1393,8 @@ fn signed_body_hash_cannot_be_replaced_or_removed() {
         h.remove("x-amz-content-sha256");
     };
     for (status, xml, backend_called) in [
-        send_signed_post(DELETE, &signed, replace, DELETE_B),
-        send_signed_post(DELETE, &signed, remove, DELETE_B),
+        send_signed_delete(&signed, replace, DELETE_B),
+        send_signed_delete(&signed, remove, DELETE_B),
     ] {
         assert_eq!(status, 403, "{xml}");
         assert!(xml.contains("<Code>SignatureDoesNotMatch</Code>"), "{xml}");
@@ -1232,8 +1405,7 @@ fn signed_body_hash_cannot_be_replaced_or_removed() {
 /// `UNSIGNED-PAYLOAD` is the client opting out of body signing, as in S3.
 #[test]
 fn unsigned_payload_body_is_not_hashed() {
-    let (status, xml, backend_called) =
-        send_signed_post(DELETE, UNSIGNED_PAYLOAD, |_| {}, DELETE_A);
+    let (status, xml, backend_called) = send_signed_delete(UNSIGNED_PAYLOAD, |_| {}, DELETE_A);
     assert_eq!(status, 200, "{xml}");
     assert!(backend_called);
 }
@@ -1253,13 +1425,13 @@ fn batch_delete_body_is_checked_against_its_digest_headers() {
         let signed = [(name, digest.as_str())];
 
         let (status, xml, backend_called) =
-            send_signed_post_with(DELETE, UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_B);
+            send_signed_delete_with(UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_B);
         assert_eq!(status, 400, "{name}: {xml}");
         assert!(xml.contains("<Code>BadDigest</Code>"), "{name}: {xml}");
         assert!(!backend_called, "{name}: reached the backend");
 
         let (status, xml, backend_called) =
-            send_signed_post_with(DELETE, UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_A);
+            send_signed_delete_with(UNSIGNED_PAYLOAD, &signed, |_| {}, DELETE_A);
         assert_eq!(status, 200, "{name}: {xml}");
         assert!(backend_called, "{name}");
     }
@@ -1317,75 +1489,23 @@ impl ProxyBackend for CaptureHeadersBackend {
 /// with `InvalidPart`.
 #[test]
 fn complete_multipart_forwards_and_signs_checksum_headers() {
-    use crate::types::AuthenticatedIdentity;
-    run(async {
-        let captured = Arc::new(std::sync::Mutex::new(None));
-        let backend = CaptureHeadersBackend {
-            captured: captured.clone(),
-        };
-        let gw = ProxyGateway::new(backend, MockRegistry, MockCreds, None);
+    let checksums = [
+        ("x-amz-checksum-crc32", "AAAAAA=="),
+        ("x-amz-checksum-type", "FULL_OBJECT"),
+        ("x-amz-sdk-checksum-algorithm", "CRC32"),
+    ];
+    let mut headers = HeaderMap::new();
+    for (name, value) in checksums {
+        headers.insert(name, value.parse().unwrap());
+    }
 
-        let mut original_headers = HeaderMap::new();
-        original_headers.insert("content-type", "application/xml".parse().unwrap());
-        original_headers.insert("x-amz-checksum-crc32", "AAAAAA==".parse().unwrap());
-        original_headers.insert("x-amz-checksum-type", "FULL_OBJECT".parse().unwrap());
-        original_headers.insert("x-amz-sdk-checksum-algorithm", "CRC32".parse().unwrap());
-        // The client's own credentials must never be forwarded; the proxy
-        // re-signs with the backend creds.
-        original_headers.insert(
-            "authorization",
-            "AWS4-HMAC-SHA256 client-bogus".parse().unwrap(),
-        );
-
-        let pending = PendingRequest {
-            operation: S3Operation::CompleteMultipartUpload {
-                bucket: "test-bucket".into(),
-                key: "big.dmg".into(),
-                upload_id: "upload-1".into(),
-            },
-            bucket_config: test_bucket_config("test-bucket"),
-            original_headers,
-            request_id: "rid".into(),
-            identity: ResolvedIdentity::Authenticated(AuthenticatedIdentity {
-                principal_name: "tester".into(),
-                allowed_scopes: vec![],
-            }),
-        };
-
-        let body = Bytes::from_static(
-            br#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"abc"</ETag><ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part></CompleteMultipartUpload>"#,
-        );
-
-        let result = gw.handle_with_body(pending, body).await;
-        assert_eq!(result.status, 200);
-
-        let sent = captured
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("backend was called");
-
-        // 1. The checksum headers reach the backend.
-        assert_eq!(sent.get("x-amz-checksum-crc32").unwrap(), "AAAAAA==");
-        assert_eq!(sent.get("x-amz-checksum-type").unwrap(), "FULL_OBJECT");
-        assert_eq!(sent.get("x-amz-sdk-checksum-algorithm").unwrap(), "CRC32");
-
-        // 2. The client's Authorization is replaced by a fresh proxy signature.
-        let auth = sent.get("authorization").unwrap().to_str().unwrap();
-        assert!(
-            auth.starts_with("AWS4-HMAC-SHA256 Credential="),
-            "expected re-signed Authorization, got: {auth}"
-        );
-
-        // 3. The checksum headers are part of SignedHeaders — without this S3
-        //    ignores them and the completion fails with InvalidPart.
-        assert!(
-            auth.contains("x-amz-checksum-crc32")
-                && auth.contains("x-amz-checksum-type")
-                && auth.contains("x-amz-sdk-checksum-algorithm"),
-            "checksum headers missing from SignedHeaders: {auth}"
-        );
-    });
+    let query = Some("uploadId=upload-1");
+    let fwd = resolve_forward(Method::POST, "/test-bucket/big.dmg", query, &headers);
+    for (name, value) in checksums {
+        assert_eq!(fwd.headers[name], value);
+        // Unsigned, S3 ignores them and the completion fails with InvalidPart.
+        assert!(signed_headers(&fwd).contains(&name), "{name} is unsigned");
+    }
 }
 
 #[test]
@@ -2310,7 +2430,7 @@ impl ProxyBackend for FactsBackend {
 
     async fn forward(
         &self,
-        _request: ForwardRequest,
+        request: ForwardRequest,
         _body: (),
     ) -> Result<ForwardResponse<()>, ProxyError> {
         let mut headers = HeaderMap::new();
@@ -2321,7 +2441,9 @@ impl ProxyBackend for FactsBackend {
                 headers,
                 body: (),
                 content_length: Some(3),
-                error_code: None,
+                // As a runtime does: read the code only where asked to.
+                error_code: (matches!(self.0, Answer::FailedIn200) && request.can_fail_in_200())
+                    .then(|| "InternalError".into()),
             }),
             Answer::Denied => Ok(ForwardResponse {
                 status: 403,

@@ -50,8 +50,11 @@ pub trait ProxyBackend: Clone + MaybeSend + MaybeSync + 'static {
     /// The request body type accepted by [`forward()`](Self::forward).
     type Body: MaybeSend + 'static;
 
-    /// Execute a presigned [`ForwardRequest`] against the backend and return
-    /// the response with a streaming body.
+    /// Execute a [`ForwardRequest`] against the backend and return the
+    /// response with a streaming body.
+    ///
+    /// Send `body` for both `PUT` and `POST`: completing a multipart upload is
+    /// a `POST` whose body lists the parts.
     fn forward(
         &self,
         request: ForwardRequest,
@@ -112,8 +115,9 @@ pub struct ForwardResponse<S> {
     pub content_length: Option<u64>,
     /// The S3 error code of an error response, for example `NoSuchKey`. The
     /// core never reads `body`, so only the runtime can fill this in, with
-    /// [`error_code_from_xml`]. `None` on success, on a `HEAD` (no body), and
-    /// from a runtime that does not read error bodies.
+    /// [`error_code_from_xml`]. A 200 can carry one too: see
+    /// [`ForwardRequest::can_fail_in_200`]. `None` on success, on a `HEAD` (no
+    /// body), and from a runtime that does not read error bodies.
     pub error_code: Option<String>,
 }
 

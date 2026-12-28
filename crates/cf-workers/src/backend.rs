@@ -30,11 +30,11 @@ use worker::{Delay, Fetch};
 /// Backend for the Cloudflare Workers runtime.
 ///
 /// Uses `FetchConnector` for `object_store` HTTP requests and `web_sys::fetch`
-/// for raw multipart operations.
+/// for batch delete and server-side copy.
 #[derive(Clone)]
 pub struct WorkerBackend;
 
-/// The byte length to wrap a streamed PUT body in, or `None` to forward the raw
+/// The byte length to wrap a streamed request body in, or `None` to forward the raw
 /// stream. Returns `None` for aws-chunked bodies (S3 sizes those from
 /// `x-amz-decoded-content-length`) and for bodies with no usable
 /// `Content-Length`.
@@ -112,6 +112,7 @@ impl ProxyBackend for WorkerBackend {
     ) -> Result<ForwardResponse<Self::ResponseBody>, ProxyError> {
         let js_body = body;
         let is_head = request.method == http::Method::HEAD;
+        let can_fail_in_200 = request.can_fail_in_200();
 
         // Build web_sys::RequestInit.
         let init = web_sys::RequestInit::new();
@@ -130,7 +131,7 @@ impl ProxyBackend for WorkerBackend {
             init.set_cache(web_sys::RequestCache::NoStore);
         }
 
-        // For PUT: stream the body through without buffering it in WASM memory.
+        // For PUT and POST: stream the body through without buffering it in WASM memory.
         // A bare `ReadableStream` body makes the Workers runtime send the
         // subrequest with
         // `Transfer-Encoding: chunked` and *drop* `Content-Length` — which S3
@@ -140,7 +141,7 @@ impl ProxyBackend for WorkerBackend {
         // real `Content-Length`. aws-chunked bodies are sized by S3 from
         // `x-amz-decoded-content-length` and keep their chunk framing, so those
         // pass through raw.
-        if request.method == http::Method::PUT {
+        if matches!(request.method, http::Method::PUT | http::Method::POST) {
             if let Some(stream) = js_body.stream() {
                 match fixed_body_length(&request.headers) {
                     Some(len) => {
@@ -185,7 +186,11 @@ impl ProxyBackend for WorkerBackend {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
 
-        let error_code = if status >= 400 && !is_head {
+        let error_code = if can_fail_in_200 {
+            // No timeout: S3 can take minutes to finish a completion, and only
+            // then says whether it failed.
+            read_error_code(&backend_ws).await
+        } else if status >= 400 && !is_head {
             error_code(&backend_ws).await
         } else {
             None

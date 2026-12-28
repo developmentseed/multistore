@@ -107,7 +107,7 @@ See [Authenticating with Backends](/auth/backend-auth) for setup details.
 
 ## Backend Prefix
 
-The `backend_prefix` field transparently prepends a path prefix to all keys when forwarding requests to the backend. Clients don't see this prefix.
+The `backend_prefix` field transparently prepends a path prefix to all keys when forwarding requests to the backend. Clients don't see this prefix. Leading and trailing slashes in it are ignored.
 
 ```toml
 [[buckets]]

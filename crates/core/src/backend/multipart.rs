@@ -2,12 +2,11 @@
 //! S3 operations.
 //!
 //! These helpers build the backend URL and sign the request for the operations
-//! that go through [`ProxyBackend::send_raw`](crate::backend::ProxyBackend::send_raw):
-//! the multipart operations (CreateMultipartUpload, UploadPart,
-//! CompleteMultipartUpload, AbortMultipartUpload) and batch delete
-//! (DeleteObjects).
+//! that can't use a presigned URL: writes whose payload hash or `x-amz-*`
+//! headers must be signed (PutObject, the multipart operations), server-side
+//! copy, and batch delete.
 
-use crate::backend::request_signer::{header_value, S3RequestSigner};
+use crate::backend::request_signer::{header_value, S3RequestSigner, UNSIGNED_PAYLOAD};
 use crate::error::ProxyError;
 use crate::types::{BucketConfig, S3Operation};
 use http::{HeaderMap, Method};
@@ -32,12 +31,18 @@ pub(crate) const S3_PATH_ENCODE_SET: &percent_encoding::AsciiSet =
 
 /// Build the backend URL for an S3 operation.
 ///
-/// Used for multipart operations that go through raw signed HTTP.
+/// Used for operations that are header-signed rather than presigned.
 pub fn build_backend_url(
     config: &BucketConfig,
     operation: &S3Operation,
 ) -> Result<String, ProxyError> {
-    let endpoint = config.option("endpoint").unwrap_or("");
+    let endpoint = match config.option("endpoint") {
+        Some(endpoint) => endpoint.to_string(),
+        None => format!(
+            "https://s3.{}.amazonaws.com",
+            config.option("region").unwrap_or("us-east-1")
+        ),
+    };
     let base = endpoint.trim_end_matches('/');
     let bucket = config.option("bucket_name").unwrap_or("");
     let bucket_is_empty = bucket.is_empty();
@@ -57,12 +62,7 @@ pub fn build_backend_url(
     // normalizes to a different — possibly cross-bucket — target.
     crate::api::request::validate_key(operation.key())?;
 
-    let mut key = String::new();
-    if let Some(prefix) = &config.backend_prefix {
-        key.push_str(prefix.trim_end_matches('/'));
-        key.push('/');
-    }
-    key.push_str(operation.key());
+    let key = crate::proxy::apply_backend_prefix(config, operation.key());
     let key = percent_encoding::utf8_percent_encode(&key, S3_PATH_ENCODE_SET).to_string();
 
     let mut url = if bucket_is_empty {
@@ -103,7 +103,7 @@ pub fn build_backend_url(
 
 /// Sign an outbound S3 request using credentials from the bucket config.
 ///
-/// Used for multipart operations only. CRUD operations use presigned URLs.
+/// Used for writes that are header-signed rather than presigned.
 pub(crate) fn sign_s3_request(
     method: &Method,
     url: &str,
@@ -138,6 +138,14 @@ pub(crate) fn sign_s3_request(
             host.to_string()
         };
         headers.insert("host", header_value("host", &host_header)?);
+        // Nothing is signed, but a backend may still check the body against
+        // the hash, and needs the sentinel to de-chunk it.
+        if payload_hash != UNSIGNED_PAYLOAD {
+            headers.insert(
+                "x-amz-content-sha256",
+                header_value("x-amz-content-sha256", payload_hash)?,
+            );
+        }
     }
 
     Ok(())
@@ -310,5 +318,39 @@ mod tests {
             url.contains("uploadId=2~abcdef1234567890")
                 || url.contains("uploadId=2%7Eabcdef1234567890")
         );
+    }
+
+    /// `endpoint` is documented as optional, derived from `region`.
+    #[test]
+    fn endpoint_defaults_to_aws_for_the_region() {
+        let mut config = test_bucket_config();
+        config.backend_options.remove("endpoint");
+        config
+            .backend_options
+            .insert("region".into(), "eu-west-1".into());
+        let op = S3Operation::PutObject {
+            bucket: "test".into(),
+            key: "a.txt".into(),
+        };
+        assert_eq!(
+            build_backend_url(&config, &op).unwrap(),
+            "https://s3.eu-west-1.amazonaws.com/my-backend-bucket/a.txt"
+        );
+    }
+
+    /// Without credentials there is no signature, but a backend may still check
+    /// the body against the hash.
+    #[test]
+    fn unsigned_requests_keep_the_payload_hash() {
+        let sent = |hash: &str| {
+            let mut headers = HeaderMap::new();
+            let url = "https://s3.us-east-1.amazonaws.com/b/k";
+            let config = test_bucket_config();
+            sign_s3_request(&Method::PUT, url, &mut headers, &config, hash).unwrap();
+            assert!(!headers.contains_key("authorization"));
+            headers.remove("x-amz-content-sha256")
+        };
+        assert_eq!(sent("abc123").unwrap(), "abc123");
+        assert_eq!(sent(UNSIGNED_PAYLOAD), None);
     }
 }

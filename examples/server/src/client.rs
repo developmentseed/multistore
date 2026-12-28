@@ -1,11 +1,14 @@
 //! Server backend using reqwest for raw HTTP and default object_store connector.
 
+use axum::body::HttpBody;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use http::HeaderMap;
 use http_body_util::BodyStream;
 use multistore::backend::ForwardResponse;
-use multistore::backend::{build_signer, create_builder, ProxyBackend, RawResponse};
+use multistore::backend::{
+    build_signer, create_builder, error_code_from_xml, ProxyBackend, RawResponse,
+};
 use multistore::error::ProxyError;
 use multistore::route_handler::ForwardRequest;
 use multistore::types::BucketConfig;
@@ -55,6 +58,7 @@ impl ProxyBackend for ServerBackend {
         request: ForwardRequest,
         body: axum::body::Body,
     ) -> Result<ForwardResponse<Self::ResponseBody>, ProxyError> {
+        let can_fail_in_200 = request.can_fail_in_200();
         let mut req_builder = self
             .client
             .request(request.method.clone(), request.url.as_str());
@@ -63,8 +67,10 @@ impl ProxyBackend for ServerBackend {
             req_builder = req_builder.header(k, v);
         }
 
-        // Attach streaming body for PUT
-        if request.method == http::Method::PUT {
+        // Attach a streaming body for PUT and POST. An empty one is left off: a
+        // wrapped stream has no known length, so it would be sent chunked.
+        if matches!(request.method, http::Method::PUT | http::Method::POST) && !body.is_end_stream()
+        {
             let body_stream = BodyStream::new(body)
                 .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) });
             req_builder = req_builder.body(reqwest::Body::wrap_stream(body_stream));
@@ -81,13 +87,29 @@ impl ProxyBackend for ServerBackend {
 
         let content_length = backend_resp.content_length();
 
+        // Other bodies stream through unread, so their error code is not
+        // reported.
+        let (body, error_code) = if can_fail_in_200 {
+            let bytes = backend_resp
+                .bytes()
+                .await
+                .map_err(|e| ProxyError::BackendError(e.to_string()))?;
+            let code = error_code_from_xml(&bytes);
+            let mut rebuilt = http::Response::new(bytes);
+            *rebuilt.status_mut() = http::StatusCode::from_u16(status)
+                .map_err(|e| ProxyError::Internal(e.to_string()))?;
+            *rebuilt.headers_mut() = headers.clone();
+            (rebuilt.into(), code)
+        } else {
+            (backend_resp, None)
+        };
+
         Ok(ForwardResponse {
             status,
             headers,
-            body: backend_resp,
+            body,
             content_length,
-            // The body streams through unread, so its error code is not reported.
-            error_code: None,
+            error_code,
         })
     }
 
@@ -174,5 +196,40 @@ impl HttpExchange for ReqwestHttpExchange {
         resp.text()
             .await
             .map_err(|e| OidcProviderError::HttpError(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::any;
+
+    /// S3 can fail a multipart completion inside a 200. The code must reach
+    /// middleware, and the client must still get the body.
+    #[tokio::test]
+    async fn a_completion_that_fails_in_a_200_reports_its_code() {
+        const FAILED: &str = "<Error><Code>InternalError</Code></Error>";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/b/k", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(any(|| async { FAILED }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        for (method, code) in [
+            (http::Method::POST, Some("InternalError")),
+            (http::Method::GET, None),
+        ] {
+            let request = ForwardRequest {
+                method,
+                url: url.parse().unwrap(),
+                headers: HeaderMap::new(),
+                request_id: "test".into(),
+            };
+            let resp = ServerBackend::new()
+                .forward(request, axum::body::Body::empty())
+                .await
+                .unwrap();
+            assert_eq!((resp.status, resp.error_code.as_deref()), (200, code));
+            assert_eq!(resp.body.text().await.unwrap(), FAILED);
+        }
     }
 }
