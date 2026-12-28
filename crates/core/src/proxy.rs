@@ -1800,15 +1800,15 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
 ///
 /// The signature covers that header's value, not the body. Without this check a
 /// captured request verifies with any body, so a signed batch delete could be
-/// replayed to delete other keys. A missing header or an `UNSIGNED-PAYLOAD` or
-/// `STREAMING-…` sentinel means the client signed no whole-body hash.
+/// replayed to delete other keys. A missing header or `UNSIGNED-PAYLOAD` means
+/// the client chose not to sign the body. `STREAMING-…` sentinels are refused:
+/// buffered operations don't decode chunked bodies or check their signatures.
 fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
     match headers
         .get("x-amz-content-sha256")
         .and_then(|v| v.to_str().ok())
     {
         None | Some(UNSIGNED_PAYLOAD) => Ok(()),
-        Some(v) if v.starts_with("STREAMING-") => Ok(()),
         Some(v) if v == hash_payload(body) => Ok(()),
         Some(_) => Err(ProxyError::ContentSha256Mismatch),
     }

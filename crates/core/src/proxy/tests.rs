@@ -1168,6 +1168,22 @@ fn buffered_body_that_matches_its_signed_hash_is_accepted() {
     }
 }
 
+/// Streaming sentinels sign no whole-body hash, and nothing here checks chunk
+/// signatures, so a buffered operation can't accept them.
+#[test]
+fn buffered_body_with_a_streaming_sentinel_is_rejected() {
+    for sentinel in [
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    ] {
+        for (target, body) in [(DELETE, DELETE_A), (COMPLETE, COMPLETE_A)] {
+            let (status, xml, backend_called) = send_signed_post(target, sentinel, |_| {}, body);
+            assert_eq!(status, 400, "{sentinel} {target:?}: {xml}");
+            assert!(!backend_called, "{sentinel} {target:?} reached the backend");
+        }
+    }
+}
+
 /// The hash can't be edited or dropped to fit a new body, because it is part
 /// of the signed text.
 #[test]
