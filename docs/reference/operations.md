@@ -13,7 +13,7 @@
 | ListBucket | `GET /{bucket}` | Response | List objects in a bucket (ListObjectsV1 and V2) |
 | ListBuckets | `GET /` | Response | List all virtual buckets |
 | CreateMultipartUpload | `POST /{bucket}/{key}?uploads` | NeedsBody | Initiate a multipart upload |
-| UploadPart | `PUT /{bucket}/{key}?partNumber=N&uploadId=ID` | NeedsBody | Upload a part |
+| UploadPart | `PUT /{bucket}/{key}?partNumber=N&uploadId=ID` | Forward | Upload a part |
 | CompleteMultipartUpload | `POST /{bucket}/{key}?uploadId=ID` | NeedsBody | Complete a multipart upload |
 | AbortMultipartUpload | `DELETE /{bucket}/{key}?uploadId=ID` | NeedsBody | Abort a multipart upload |
 
@@ -21,7 +21,39 @@
 
 - **Forward** — A presigned URL is generated and returned to the runtime, which executes it with its native HTTP client. Bodies stream directly between client and backend without buffering.
 - **Response** — The handler builds a complete response (XML for LIST, error responses) and returns it. No presigned URL involved.
-- **NeedsBody** — The runtime collects the request body, then the handler signs and sends the request via raw HTTP (`backend.send_raw()`). Used by multipart and batch delete.
+- **NeedsBody** — The runtime collects the request body, then the handler signs and sends the request via raw HTTP (`backend.send_raw()`). Used by the multipart control operations (create, complete, abort) and batch delete.
+
+### Backend support and differences from AWS S3
+
+"Routed" means the core forwards the operation to the backend, but it is not covered by the integration tests there. Azure and GCS backends also need the `azure` and `gcp` Cargo features.
+
+| Operation | S3 backend | Azure / GCS backend | Differences from AWS S3 |
+|-----------|------------|---------------------|-------------------------|
+| GetObject, HeadObject | Yes | Routed | Range and conditional headers work; `versionId` returns `501` |
+| PutObject | Yes | Routed, except `aws-chunked` bodies | Conditional headers work; most `x-amz-*` headers are dropped (see "Writes and request headers") |
+| DeleteObject | Yes | Routed | `versionId` returns `501` |
+| DeleteObjects | Yes | No (`501`) | Each key is authorized separately |
+| CopyObject | Yes | No (`400`) | Source and destination must share an endpoint and region |
+| ListBucket | Yes | Routed | At most 1000 keys per page |
+| ListBuckets | Yes | Yes | Lists the proxy's virtual buckets, not the backend's |
+| CreateMultipartUpload | Yes | No (`400`) | Most `x-amz-*` headers are dropped |
+| UploadPart, CompleteMultipartUpload, AbortMultipartUpload | Yes | No (`400`) | Conditional headers work on completion |
+
+### Unsupported operations
+
+S3 selects most operations by query parameter (`?tagging`, `?acl`, `?policy`). The proxy returns `501 NotImplemented` for the ones it does not support, because ignoring the parameter would run a different operation: `PUT ?tagging` would overwrite the object, and `DELETE ?tagging` would delete it.
+
+| Operation | Response |
+|-----------|----------|
+| Object tagging, ACL, retention, legal hold and attributes | `501` |
+| ListParts, ListMultipartUploads, UploadPartCopy | `501` |
+| Object versions (`versionId`, ListObjectVersions) | `501` |
+| RestoreObject, SelectObjectContent | `501` |
+| CreateBucket, DeleteBucket | `501` |
+| Bucket settings (location, policy, versioning, lifecycle, CORS, ...) | `501` |
+| HeadBucket | Not rejected, but handled as a HeadObject with an empty key, so the result depends on the backend and its `backend_prefix` |
+
+On `PUT`, `POST` and `DELETE`, any query parameter the proxy does not recognize is rejected, apart from `x-id` and `X-Amz-*`. On `GET` and `HEAD`, only known S3 subresources are rejected, so extra parameters such as cache-busters still work.
 
 ### Batch delete authorization
 

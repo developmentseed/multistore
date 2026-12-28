@@ -129,9 +129,9 @@ The gateway takes the resolved bucket config and dispatches it based on the S3 o
 
 ### `Forward(ForwardResponse<S>)`
 
-Used for: **GET, HEAD, PUT, DELETE**
+Used for: **GET, HEAD, PUT, DELETE, UploadPart**
 
-The handler generates a presigned URL using the backend's `Signer`, then the core calls the runtime-provided `ProxyBackend::forward` to execute the HTTP request. `forward` returns a `ForwardResponse<ResponseBody>` with the backend's status, headers, content length, and an opaque streaming body. The core observes the response metadata (status, content length) and fires `after_dispatch` callbacks on all middleware before returning the response to the runtime. The response body type is the `ProxyBackend::ResponseBody` associated type (and the request body the `ProxyBackend::Body` associated type) — on CF Workers `ResponseBody` is a `web_sys::Response` (zero-copy), on native runtimes it's a `reqwest::Response` or similar.
+The handler generates a presigned URL using the backend's `Signer` (or, for UploadPart and `aws-chunked` uploads, a header-signed request), then the core calls the runtime-provided `ProxyBackend::forward` to execute the HTTP request. `forward` returns a `ForwardResponse<ResponseBody>` with the backend's status, headers, content length, and an opaque streaming body. The core observes the response metadata (status, content length) and fires `after_dispatch` callbacks on all middleware before returning the response to the runtime. The response body type is the `ProxyBackend::ResponseBody` associated type (and the request body the `ProxyBackend::Body` associated type) — on CF Workers `ResponseBody` is a `web_sys::Response` (zero-copy), on native runtimes it's a `reqwest::Response` or similar.
 
 - Presigned URL TTL: 300 seconds
 - Headers forwarded: `range`, `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since`, `content-type`, `content-length`, `content-md5`, `content-encoding`, `content-disposition`, `cache-control`, `x-amz-content-sha256`
@@ -147,7 +147,7 @@ LIST supports backend-side pagination. V2 uses `continuation-token` and `start-a
 
 ### `NeedsBody(PendingRequest)` (internal)
 
-Used for: **CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, and DeleteObjects (batch delete)**
+Used for: **CreateMultipartUpload, CompleteMultipartUpload, AbortMultipartUpload, and DeleteObjects (batch delete)**
 
 These operations need the request body — the XML body for `CompleteMultipartUpload`, or the key list for `DeleteObjects` (each key is authorized individually once the body arrives). When using `handle_request`, this is resolved internally — the gateway calls the `collect_body` closure provided by the runtime and returns the result as `GatewayResponse::Response`. Runtimes never see this variant.
 
