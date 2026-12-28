@@ -108,17 +108,8 @@ pub fn parse_sigv4_presigned(query: &str) -> Result<PresignedSig, ProxyError> {
         .parse::<u64>()
         .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Expires".into()))?;
 
-    let auth = build_sigv4_auth(&credential, &signed_headers, &signature)?;
-    // As in S3: without `host` the URL would verify on any deployment that
-    // shares the credential.
-    if !auth.signed_headers.iter().any(|h| h == "host") {
-        return Err(ProxyError::InvalidRequest(
-            "X-Amz-SignedHeaders must include host".into(),
-        ));
-    }
-
     Ok(PresignedSig {
-        auth,
+        auth: build_sigv4_auth(&credential, &signed_headers, &signature)?,
         amz_date,
         expires,
         session_token: query_param(query, "X-Amz-Security-Token").map(decode),
@@ -129,6 +120,11 @@ pub fn parse_sigv4_presigned(query: &str) -> Result<PresignedSig, ProxyError> {
 ///
 /// The string-to-sign date is read from the `x-amz-date` header; the payload
 /// hash is supplied by the caller (from `x-amz-content-sha256`).
+///
+/// Before checking the signature this also enforces, like S3, what the
+/// signature alone can't: that the request was signed within 15 minutes of now
+/// and that every `x-amz-*` header on it was signed. Errors are returned for
+/// those; `Ok(false)` means only that the signature didn't match.
 pub fn verify_sigv4_signature(
     method: &http::Method,
     uri_path: &str,
@@ -138,11 +134,14 @@ pub fn verify_sigv4_signature(
     secret_access_key: &str,
     payload_hash: &str,
 ) -> Result<bool, ProxyError> {
-    let canonical_query = canonicalize_query_string(query_string);
     let amz_date = headers
         .get("x-amz-date")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    check_request_time(amz_date)?;
+    check_amz_headers_signed(headers, auth)?;
+
+    let canonical_query = canonicalize_query_string(query_string);
     verify_signed(
         method,
         uri_path,
@@ -196,6 +195,28 @@ pub fn verify_sigv4_presigned(
     )
 }
 
+/// How far a signer's clock may be from ours, matching S3.
+const MAX_CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(15);
+
+/// Parse a SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
+fn parse_amz_date(amz_date: &str) -> Result<chrono::DateTime<chrono::Utc>, ProxyError> {
+    chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+        .map(|d| d.and_utc())
+        .map_err(|_| ProxyError::InvalidRequest("missing or invalid x-amz-date".into()))
+}
+
+/// Reject a header-signed request whose `x-amz-date` is more than
+/// [`MAX_CLOCK_SKEW`] from now. Otherwise a captured request could be replayed
+/// for as long as its credential lives.
+fn check_request_time(amz_date: &str) -> Result<(), ProxyError> {
+    let age = chrono::Utc::now() - parse_amz_date(amz_date)?;
+    if age.abs() > MAX_CLOCK_SKEW {
+        tracing::warn!(%amz_date, "request time too skewed");
+        return Err(ProxyError::RequestTimeTooSkewed);
+    }
+    Ok(())
+}
+
 /// Longest presigned-URL lifetime accepted, in seconds (7 days, matching S3).
 const MAX_PRESIGNED_EXPIRES: u64 = 604_800;
 
@@ -206,7 +227,6 @@ const MAX_PRESIGNED_EXPIRES: u64 = 604_800;
 /// `X-Amz-Expires` cap also keeps the date arithmetic far from overflow on
 /// unauthenticated input.
 fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), ProxyError> {
-    const FUTURE_SKEW: chrono::Duration = chrono::Duration::minutes(15);
     const EXPIRY_SKEW: chrono::Duration = chrono::Duration::seconds(5);
 
     if expires_secs > MAX_PRESIGNED_EXPIRES {
@@ -214,12 +234,10 @@ fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), Proxy
             "X-Amz-Expires must be at most {MAX_PRESIGNED_EXPIRES} seconds"
         )));
     }
-    let signed = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
-        .map_err(|_| ProxyError::InvalidRequest("invalid X-Amz-Date".into()))?
-        .and_utc();
+    let signed = parse_amz_date(amz_date)?;
     let now = chrono::Utc::now();
 
-    if now + FUTURE_SKEW < signed {
+    if now + MAX_CLOCK_SKEW < signed {
         tracing::warn!(%amz_date, "presigned URL not yet valid");
         return Err(ProxyError::AccessDenied);
     }
@@ -230,9 +248,9 @@ fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), Proxy
     Ok(())
 }
 
-/// Reject `x-amz-*` request headers the URL didn't sign (S3's
-/// `HeadersNotSigned`). Unsigned, they could change what a presigned request
-/// does, e.g. `x-amz-copy-source` turns a presigned PUT into a CopyObject.
+/// Reject `x-amz-*` request headers that weren't signed (S3's
+/// `HeadersNotSigned`). Unsigned, they could change what a signed request does,
+/// e.g. `x-amz-copy-source` turns a signed PUT into a CopyObject.
 ///
 /// `x-amz-cf-id` is exempt, as in S3: CloudFront (and edge-optimized API
 /// Gateway) adds it to every origin request.
@@ -244,7 +262,7 @@ fn check_amz_headers_signed(headers: &HeaderMap, auth: &SigV4Auth) -> Result<(),
     }) {
         tracing::warn!(
             header = name,
-            "presigned request carries an unsigned x-amz-* header"
+            "signed request carries an unsigned x-amz-* header"
         );
         return Err(ProxyError::AccessDenied);
     }
@@ -273,7 +291,7 @@ pub fn redact_query(query: &str) -> String {
 /// already-canonicalized query, payload hash, and string-to-sign date so the
 /// header vs. presigned differences live entirely in the thin wrappers above.
 #[allow(clippy::too_many_arguments)]
-fn verify_signed(
+pub(super) fn verify_signed(
     method: &http::Method,
     uri_path: &str,
     canonical_query: &str,
@@ -287,11 +305,14 @@ fn verify_signed(
         .signed_headers
         .iter()
         .map(|name| {
+            // Every value of a repeated header is signed, comma-joined per the
+            // SigV4 spec. Otherwise a second value could be added unsigned.
             let value = headers
-                .get(name.as_str())
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim();
+                .get_all(name.as_str())
+                .iter()
+                .map(|v| v.to_str().unwrap_or("").trim())
+                .collect::<Vec<_>>()
+                .join(",");
             format!("{}:{}\n", name, value)
         })
         .collect();
@@ -356,6 +377,9 @@ fn verify_signed(
 
 /// Build a [`SigV4Auth`] from the raw credential scope, signed headers, and
 /// signature strings (decoded — no percent-encoding).
+///
+/// As in S3, `host` must be signed: without it the signature would verify on
+/// any deployment that shares the credential.
 fn build_sigv4_auth(
     credential: &str,
     signed_headers: &str,
@@ -369,12 +393,19 @@ fn build_sigv4_auth(
         ));
     }
 
+    let signed_headers: Vec<String> = signed_headers.split(';').map(String::from).collect();
+    if !signed_headers.iter().any(|h| h == "host") {
+        return Err(ProxyError::InvalidRequest(
+            "SignedHeaders must include host".into(),
+        ));
+    }
+
     Ok(SigV4Auth {
         access_key_id: cred_parts[0].to_string(),
         date_stamp: cred_parts[1].to_string(),
         region: cred_parts[2].to_string(),
         service: cred_parts[3].to_string(),
-        signed_headers: signed_headers.split(';').map(String::from).collect(),
+        signed_headers,
         signature: signature.to_string(),
     })
 }

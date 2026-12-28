@@ -141,8 +141,7 @@ fn signed_get_headers(
     access_key_id: &str,
     secret_access_key: &str,
 ) -> HeaderMap {
-    let date_stamp = "20240101";
-    let amz_date = "20240101T000000Z";
+    let (date_stamp, amz_date) = now_stamps();
     let region = "us-east-1";
     let payload_hash = "UNSIGNED-PAYLOAD";
 
@@ -158,8 +157,8 @@ fn signed_get_headers(
         &headers,
         access_key_id,
         secret_access_key,
-        date_stamp,
-        amz_date,
+        &date_stamp,
+        &amz_date,
         region,
         &["host", "x-amz-content-sha256", "x-amz-date"],
         payload_hash,
@@ -234,8 +233,7 @@ fn valid_signature_with_unsorted_query_params() {
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let config = MockConfig::with_credential(secret);
 
-        let date_stamp = "20240101";
-        let amz_date = "20240101T000000Z";
+        let (date_stamp, amz_date) = now_stamps();
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -251,8 +249,8 @@ fn valid_signature_with_unsorted_query_params() {
             &headers,
             "AKIAIOSFODNN7EXAMPLE",
             secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &["host", "x-amz-content-sha256", "x-amz-date"],
             payload_hash,
@@ -314,15 +312,19 @@ fn garbage_signature_is_rejected() {
 
         let mut headers = HeaderMap::new();
         headers.insert("host", "s3.example.com".parse().unwrap());
-        headers.insert("x-amz-date", "20240101T000000Z".parse().unwrap());
+        let (date_stamp, amz_date) = now_stamps();
+        headers.insert("x-amz-date", amz_date.parse().unwrap());
         headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
         headers.insert(
             "authorization",
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20240101/us-east-1/s3/aws4_request, \
-             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
-             Signature=0000000000000000000000000000000000000000000000000000000000000000"
-                .parse()
-                .unwrap(),
+            format!(
+                "AWS4-HMAC-SHA256 \
+                 Credential=AKIAIOSFODNN7EXAMPLE/{date_stamp}/us-east-1/s3/aws4_request, \
+                 SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={}",
+                "0".repeat(64)
+            )
+            .parse()
+            .unwrap(),
         );
 
         let err = resolve_identity(
@@ -444,8 +446,7 @@ fn temporary_credential_wrong_session_token_is_rejected() {
             },
         };
 
-        let date_stamp = "20240101";
-        let amz_date = "20240101T000000Z";
+        let (date_stamp, amz_date) = now_stamps();
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -461,8 +462,8 @@ fn temporary_credential_wrong_session_token_is_rejected() {
             &headers,
             "ASIATEMP1234EXAMPLE",
             secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &[
                 "host",
@@ -515,8 +516,7 @@ fn temporary_credential_wrong_signature_is_rejected() {
 
         let config = MockConfig::empty();
 
-        let date_stamp = "20240101";
-        let amz_date = "20240101T000000Z";
+        let (date_stamp, amz_date) = now_stamps();
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -533,8 +533,8 @@ fn temporary_credential_wrong_signature_is_rejected() {
             &headers,
             "ASIATEMP1234EXAMPLE",
             wrong_secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &[
                 "host",
@@ -615,7 +615,7 @@ fn sigv4_test_vector_get_vanilla() {
         signature: "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31".to_string(),
     };
 
-    let result = verify_sigv4_signature(
+    let result = sigv4::verify_signed(
         &http::Method::GET,
         "/",
         "",
@@ -623,6 +623,7 @@ fn sigv4_test_vector_get_vanilla() {
         &auth,
         secret,
         payload_hash,
+        amz_date,
     )
     .unwrap();
 
@@ -651,14 +652,15 @@ fn sigv4_test_vector_query_order() {
     };
 
     // Pass UNSORTED query — our canonicalization should sort to Param1=value1&Param2=value2
-    let result = verify_sigv4_signature(
+    let result = sigv4::verify_signed(
         &http::Method::GET,
         "/",
-        "Param2=value2&Param1=value1",
+        &sigv4::canonicalize_query_string("Param2=value2&Param1=value1"),
         &headers,
         &auth,
         secret,
         payload_hash,
+        amz_date,
     )
     .unwrap();
 
@@ -674,8 +676,7 @@ fn sigv4_test_vector_query_order() {
 fn sigv4_list_objects_with_security_token_and_port() {
     let secret = "TempSecretKey1234567890EXAMPLE000000000000";
     let session_token = "FwoGZXIvYXdzEBYaDGFiY2RlZjEyMzQ1Ng";
-    let date_stamp = "20240101";
-    let amz_date = "20240101T000000Z";
+    let (date_stamp, amz_date) = now_stamps();
     let payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     let mut headers = HeaderMap::new();
@@ -692,8 +693,8 @@ fn sigv4_list_objects_with_security_token_and_port() {
         &headers,
         "ASIATEMP1234EXAMPLE",
         secret,
-        date_stamp,
-        amz_date,
+        &date_stamp,
+        &amz_date,
         "us-east-1",
         &[
             "host",
@@ -773,8 +774,7 @@ fn temporary_credential_round_trip() {
         };
         let config = MockConfig::empty();
 
-        let date_stamp = "20240101";
-        let amz_date = "20240101T000000Z";
+        let (date_stamp, amz_date) = now_stamps();
         let payload_hash = "UNSIGNED-PAYLOAD";
 
         let mut headers = HeaderMap::new();
@@ -790,8 +790,8 @@ fn temporary_credential_round_trip() {
             &headers,
             "ASIATEMP1234EXAMPLE",
             secret,
-            date_stamp,
-            amz_date,
+            &date_stamp,
+            &amz_date,
             "us-east-1",
             &[
                 "host",
@@ -1332,12 +1332,16 @@ fn replay_presigned_as_header_auth(
         let as_header =
             resolve_identity(&method, path, query, &headers, &config, Some(&resolver)).await;
 
-        // Without its presigned params the query is not the text that was
-        // signed, so dropping them to look header-signed must not verify.
+        // Dropping the presigned params gets past the mixed-auth check, but the
+        // `x-amz-*` headers header auth needs were not signed by the URL, and
+        // an old signing time is refused before that.
         let stripped =
             resolve_identity(&method, path, "", &headers, &config, Some(&resolver)).await;
         assert!(
-            matches!(stripped, Err(ProxyError::SignatureDoesNotMatch)),
+            matches!(
+                stripped,
+                Err(ProxyError::AccessDenied | ProxyError::RequestTimeTooSkewed)
+            ),
             "{stripped:?}"
         );
 
@@ -1376,5 +1380,143 @@ fn presigned_put_replayed_as_header_auth_copy_is_rejected() {
     assert!(
         matches!(as_header, Err(ProxyError::InvalidRequest(_))),
         "{as_header:?}"
+    );
+}
+
+// ── Header-auth policy checks ───────────────────────────────────
+
+/// Resolve a PUT signed at `signed_at` over `signed_headers`, with
+/// `extra_header` added after signing.
+fn resolve_header_auth(
+    signed_at: chrono::DateTime<chrono::Utc>,
+    signed_headers: &[&str],
+    extra_header: Option<(&'static str, &'static str)>,
+) -> Result<crate::types::ResolvedIdentity, ProxyError> {
+    let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    let path = "/test-bucket/key.txt";
+    let amz_date = signed_at.format("%Y%m%dT%H%M%SZ").to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "s3.example.com".parse().unwrap());
+    headers.insert("x-amz-date", amz_date.parse().unwrap());
+    headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+    let auth = sign_request(
+        &http::Method::PUT,
+        path,
+        "",
+        &headers,
+        "AKIAIOSFODNN7EXAMPLE",
+        secret,
+        &amz_date[..8],
+        &amz_date,
+        "us-east-1",
+        signed_headers,
+        "UNSIGNED-PAYLOAD",
+    );
+    headers.insert("authorization", auth.parse().unwrap());
+    if let Some((name, value)) = extra_header {
+        headers.insert(name, value.parse().unwrap());
+    }
+    run(resolve_identity(
+        &http::Method::PUT,
+        path,
+        "",
+        &headers,
+        &MockConfig::with_credential(secret),
+        None,
+    ))
+}
+
+const SIGNED: &[&str] = &["host", "x-amz-content-sha256", "x-amz-date"];
+
+#[test]
+fn header_auth_enforces_the_clock_skew() {
+    for (minutes, ok) in [(-16, false), (-14, true), (14, true), (16, false)] {
+        let signed_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        let result = resolve_header_auth(signed_at, SIGNED, None);
+        let skewed = matches!(result, Err(ProxyError::RequestTimeTooSkewed));
+        assert!(
+            result.is_ok() == ok && skewed != ok,
+            "{minutes} min: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn header_auth_with_an_invalid_date_is_rejected() {
+    let result = resolve_header_auth(
+        chrono::Utc::now(),
+        SIGNED,
+        Some(("x-amz-date", "not-a-date")),
+    );
+    assert!(
+        matches!(result, Err(ProxyError::InvalidRequest(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn header_auth_with_an_unsigned_amz_header_is_rejected() {
+    // Would turn the signed PUT into a CopyObject.
+    let copy_source = Some(("x-amz-copy-source", "/private-bucket/secret.csv"));
+    let result = resolve_header_auth(chrono::Utc::now(), SIGNED, copy_source);
+    assert!(
+        matches!(result, Err(ProxyError::AccessDenied)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn header_auth_with_a_second_value_for_a_signed_header_is_rejected() {
+    // Its name is in `SignedHeaders`, so only the signature can catch the value.
+    let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    let path = "/test-bucket/key.txt";
+    let (date_stamp, amz_date) = now_stamps();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "s3.example.com".parse().unwrap());
+    headers.insert("x-amz-acl", "private".parse().unwrap());
+    headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+    headers.insert("x-amz-date", amz_date.parse().unwrap());
+    let auth = sign_request(
+        &http::Method::PUT,
+        path,
+        "",
+        &headers,
+        "AKIAIOSFODNN7EXAMPLE",
+        secret,
+        &date_stamp,
+        &amz_date,
+        "us-east-1",
+        &["host", "x-amz-acl", "x-amz-content-sha256", "x-amz-date"],
+        "UNSIGNED-PAYLOAD",
+    );
+    headers.insert("authorization", auth.parse().unwrap());
+    headers.append("x-amz-acl", "public-read".parse().unwrap());
+
+    let result = run(resolve_identity(
+        &http::Method::PUT,
+        path,
+        "",
+        &headers,
+        &MockConfig::with_credential(secret),
+        None,
+    ));
+    assert!(
+        matches!(result, Err(ProxyError::SignatureDoesNotMatch)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn header_auth_through_cloudfront_is_accepted() {
+    let result = resolve_header_auth(chrono::Utc::now(), SIGNED, Some(("x-amz-cf-id", "abc")));
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn header_auth_without_signed_host_is_rejected() {
+    let result = resolve_header_auth(chrono::Utc::now(), &SIGNED[1..], None);
+    assert!(
+        matches!(result, Err(ProxyError::InvalidRequest(_))),
+        "{result:?}"
     );
 }

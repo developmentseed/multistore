@@ -51,6 +51,11 @@ pub enum ProxyError {
     #[error("expired credentials")]
     ExpiredCredentials,
 
+    /// The request was signed too long before or after the proxy's current
+    /// time. SDKs recognize S3's `RequestTimeTooSkewed` code as a clock problem.
+    #[error("the difference between the request time and the server's time is too large")]
+    RequestTimeTooSkewed,
+
     /// The OIDC token provided for STS role assumption is invalid or untrusted.
     #[error("invalid OIDC token: {0}")]
     InvalidOidcToken(String),
@@ -105,6 +110,7 @@ impl ProxyError {
             Self::EntityTooLarge => "EntityTooLarge",
             Self::MissingAuth => "AccessDenied",
             Self::ExpiredCredentials => "ExpiredToken",
+            Self::RequestTimeTooSkewed => "RequestTimeTooSkewed",
             Self::InvalidOidcToken(_) => "InvalidIdentityToken",
             Self::RoleNotFound(_) => "AccessDenied",
             Self::BackendError(_) => "ServiceUnavailable",
@@ -121,7 +127,7 @@ impl ProxyError {
         match self {
             Self::BucketNotFound(_) | Self::NoSuchKey(_) => 404,
             Self::AccessDenied | Self::MissingAuth | Self::ExpiredCredentials => 403,
-            Self::SignatureDoesNotMatch => 403,
+            Self::SignatureDoesNotMatch | Self::RequestTimeTooSkewed => 403,
             Self::InvalidRequest(_) => 400,
             Self::MalformedXml(_) => 400,
             Self::NotImplemented(_) => 501,

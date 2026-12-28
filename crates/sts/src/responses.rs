@@ -154,6 +154,7 @@ pub fn build_sts_error_response(err: &ProxyError) -> (u16, String) {
             "ExpiredToken",
             "the security token included in the request is expired".to_string(),
         ),
+        ProxyError::RequestTimeTooSkewed => (403, "RequestTimeTooSkewed", err.to_string()),
         _ => (500, "InternalError", "internal error".to_string()),
     };
 

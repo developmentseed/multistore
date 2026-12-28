@@ -20,6 +20,7 @@ The proxy returns S3-compatible error responses in XML format:
 | SignatureDoesNotMatch | 403 | `SignatureDoesNotMatch` | SigV4 signature verification failed |
 | MissingAuth | 403 | `AccessDenied` | Authentication required but no credentials provided |
 | ExpiredCredentials | 403 | `ExpiredToken` | Temporary credentials have expired |
+| RequestTimeTooSkewed | 403 | `RequestTimeTooSkewed` | `x-amz-date` on a header-signed request is more than 15 minutes from the proxy's clock |
 | InvalidOidcToken | 400 | `InvalidIdentityToken` | JWT validation failed (bad signature, untrusted issuer, etc.) |
 | RoleNotFound | 403 | `AccessDenied` | Requested role doesn't exist in config |
 | InvalidRequest | 400 | `InvalidRequest` | Malformed S3 request |
