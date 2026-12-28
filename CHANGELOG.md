@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.9.0](https://github.com/developmentseed/multistore/compare/v0.8.0...v0.9.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** ProxyBackend::forward now receives multipart POST requests and must send their body.
+* **core:** check buffered bodies against their signed hash ([#186](https://github.com/developmentseed/multistore/issues/186))
+* **core:** ForwardResponse has a new error_code field, and CompletedRequest has new required fields.
+* **core:** keep the ProxyError on gateway-built error responses ([#173](https://github.com/developmentseed/multistore/issues/173))
+* **auth:** ProxyError gains RequestTimeTooSkewed, and header-signed requests that fail these checks are now refused.
+* **core:** make RouteHandler::handle a native async method ([#156](https://github.com/developmentseed/multistore/issues/156))
+
+### Features
+
+* **auth:** verify inbound SigV4 presigned URLs ([#125](https://github.com/developmentseed/multistore/issues/125)) ([cd7317d](https://github.com/developmentseed/multistore/commit/cd7317d230c0d4adff90bbc572045228c7f34f6b))
+* **core:** keep the ProxyError on gateway-built error responses ([#173](https://github.com/developmentseed/multistore/issues/173)) ([57da47f](https://github.com/developmentseed/multistore/commit/57da47f636fc339dbc60ce51d0cd453c7104f6b2))
+* **core:** let the backend check streamed bodies against their signed hash ([#189](https://github.com/developmentseed/multistore/issues/189)) ([297fd87](https://github.com/developmentseed/multistore/commit/297fd879647a2eabe2b44a2609787227f43e6246))
+* **core:** report what happened at the backend to after_dispatch ([#179](https://github.com/developmentseed/multistore/issues/179)) ([de0a8c2](https://github.com/developmentseed/multistore/commit/de0a8c26ba505411586339fc931fda8c20182937))
+* **deps:** bump worker to 0.9 for the cf-workers runtime ([#124](https://github.com/developmentseed/multistore/issues/124)) ([7361038](https://github.com/developmentseed/multistore/commit/7361038a8f31e1cce7c25df384a860545d5a2494))
+
+
+### Bug Fixes
+
+* **api:** reject versioned object requests and ListObjectVersions with 501 ([#180](https://github.com/developmentseed/multistore/issues/180)) ([bcebc08](https://github.com/developmentseed/multistore/commit/bcebc080bb240b118f30ece79acf39ffda4da915))
+* **auth:** allow x-amz-content-sha256 to be unsigned in header auth ([#187](https://github.com/developmentseed/multistore/issues/187)) ([66d4900](https://github.com/developmentseed/multistore/commit/66d4900b5130cb53df28c1ead5242e0b2c128881))
+* **auth:** check age and signed headers on header-signed requests ([#185](https://github.com/developmentseed/multistore/issues/185)) ([7474b58](https://github.com/developmentseed/multistore/commit/7474b5845578c15278aa1922620b144bf6c9ce54))
+* **auth:** refuse requests with both header and presigned auth ([#184](https://github.com/developmentseed/multistore/issues/184)) ([218aa9a](https://github.com/developmentseed/multistore/commit/218aa9afe2a2cf50116f576bbd41bf6d950edce8))
+* **cf-workers:** send Accept-Encoding on backend reads so stored encodings pass through ([#165](https://github.com/developmentseed/multistore/issues/165)) ([d857803](https://github.com/developmentseed/multistore/commit/d857803072f7a66e9261794676ee37a9268b8dcd))
+* **core:** check buffered bodies against their signed hash ([#186](https://github.com/developmentseed/multistore/issues/186)) ([673fb67](https://github.com/developmentseed/multistore/commit/673fb67abfcfa92e53e280be4840d02e47f3f7b7))
+* **core:** validate User-Agent up front and stop unwrapping header values ([#152](https://github.com/developmentseed/multistore/issues/152)) ([3ee610c](https://github.com/developmentseed/multistore/commit/3ee610c6077aa3ecd3c0ee349d7bfc08bbdc7f22))
+* **deps:** bump quinn, rustls, serde_json, url and webpki crates to clear cargo audit advisories ([f4120ed](https://github.com/developmentseed/multistore/commit/f4120ede3411eff516291a54546da647935c8f49))
+* **deps:** bump rand from 0.8.5 to 0.8.8 ([#183](https://github.com/developmentseed/multistore/issues/183)) ([25a306f](https://github.com/developmentseed/multistore/commit/25a306f1c4aae64e331cbce8bdb07f1561f51369))
+* **proxy:** reject SSE-C and named-KMS-key writes instead of silently dropping them ([#174](https://github.com/developmentseed/multistore/issues/174)) ([bf8f1fc](https://github.com/developmentseed/multistore/commit/bf8f1fcc44aac840e0d5e35da367f9435c2616a9))
+
+
+### Code Refactoring
+
+* **core:** make RouteHandler::handle a native async method ([#156](https://github.com/developmentseed/multistore/issues/156)) ([ddad94b](https://github.com/developmentseed/multistore/commit/ddad94b35db75cbb852bbfcc76ab1f8b7165fcfb))
+
 ## [0.8.0](https://github.com/developmentseed/multistore/compare/v0.7.2...v0.8.0) (2026-10-01)
 
 
