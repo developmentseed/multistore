@@ -138,10 +138,13 @@ pub enum OidcProviderError {
     #[error("credential exchange failed: {0}")]
     ExchangeError(String),
 
-    /// The backend cloud's STS returned an error document (e.g. AWS
-    /// `InvalidIdentityToken`). The `code`/`message` come from the provider and
-    /// usually point at a trust-policy or issuer misconfiguration; they are not
-    /// sanitized, so do not echo them verbatim to untrusted callers.
+    /// The backend cloud's token service answered the exchange with an error
+    /// document (e.g. AWS STS `InvalidIdentityToken`, Azure AD `invalid_client`,
+    /// GCP STS `invalid_grant`, GCP IAM `PERMISSION_DENIED`). The
+    /// `code`/`message` come from the provider and usually point at a
+    /// trust-policy or issuer misconfiguration, though some codes report a
+    /// temporary fault; they are not sanitized, so do not echo them verbatim to
+    /// untrusted callers.
     #[error("STS returned an error: {code}: {message}")]
     StsError {
         /// Provider error code (e.g. `InvalidIdentityToken`).
@@ -178,12 +181,29 @@ impl From<OidcProviderError> for multistore::error::ProxyError {
                 tracing::error!(
                     sts_code = %code,
                     sts_message = %message,
-                    "backend STS rejected the federation exchange"
+                    "backend STS answered the federation exchange with an error"
                 );
                 match code.as_str() {
                     // The role's trust policy / permissions deny the proxy
                     // identity: the object genuinely cannot be served → 403.
                     "AccessDenied" => ProxyError::AccessDenied,
+                    // The broker reported a temporary fault, not a verdict on
+                    // our assertion → 503 (retryable). First the AWS STS codes
+                    // (`IDPCommunicationError`: AWS could not reach our issuer),
+                    // then the OAuth ones, then Google's.
+                    "Throttling"
+                    | "ThrottlingException"
+                    | "ServiceUnavailable"
+                    | "InternalFailure"
+                    | "IDPCommunicationError"
+                    | "temporarily_unavailable"
+                    | "server_error"
+                    | "UNAVAILABLE"
+                    | "INTERNAL"
+                    | "RESOURCE_EXHAUSTED"
+                    | "DEADLINE_EXCEEDED" => {
+                        ProxyError::CredentialBrokerUnavailable(format!("{code}: {message}"))
+                    }
                     // Our minted assertion was rejected (bad key, issuer, or no
                     // registered provider), or any other STS error → 502: the
                     // gateway failed to authenticate to its upstream broker.
@@ -205,11 +225,11 @@ impl From<OidcProviderError> for multistore::error::ProxyError {
             // → 503 (retryable), distinct from a permanent auth rejection.
             OidcProviderError::HttpError(detail) => {
                 tracing::error!(error = %detail, "backend STS transport error");
-                ProxyError::BackendError(detail)
+                ProxyError::CredentialBrokerUnavailable(detail)
             }
             OidcProviderError::ExchangeError(detail) => {
                 tracing::error!(error = %detail, "backend credential exchange failed");
-                ProxyError::BackendError(detail)
+                ProxyError::CredentialBrokerUnavailable(detail)
             }
         }
     }
@@ -411,6 +431,10 @@ mod tests {
             OidcProviderError::ExchangeError("boom".into()).into();
         assert_eq!(proxy_err.status_code(), 503);
         assert!(proxy_err.to_string().contains("boom"));
+        assert!(matches!(
+            proxy_err,
+            multistore::error::ProxyError::CredentialBrokerUnavailable(_)
+        ));
     }
 
     #[test]
@@ -418,6 +442,12 @@ mod tests {
         let proxy_err: multistore::error::ProxyError =
             OidcProviderError::HttpError("connreset".into()).into();
         assert_eq!(proxy_err.status_code(), 503);
+        // Distinct from a store's BackendError, so a runtime can tell the two
+        // apart without knowing which middleware raised it.
+        assert!(matches!(
+            proxy_err,
+            multistore::error::ProxyError::CredentialBrokerUnavailable(_)
+        ));
     }
 
     #[test]
@@ -438,6 +468,31 @@ mod tests {
             !safe.contains("your account"),
             "raw STS message leaked: {safe}"
         );
+    }
+
+    #[test]
+    fn temporary_sts_errors_map_to_retryable_503() {
+        for code in [
+            "Throttling",
+            "ThrottlingException",
+            "ServiceUnavailable",
+            "InternalFailure",
+            "IDPCommunicationError",
+        ] {
+            let proxy_err: multistore::error::ProxyError = OidcProviderError::StsError {
+                code: code.into(),
+                message: "try again".into(),
+            }
+            .into();
+            assert_eq!(proxy_err.status_code(), 503, "{code}");
+            assert!(
+                matches!(
+                    proxy_err,
+                    multistore::error::ProxyError::CredentialBrokerUnavailable(_)
+                ),
+                "{code}"
+            );
+        }
     }
 
     #[test]

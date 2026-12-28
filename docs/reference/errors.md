@@ -30,6 +30,8 @@ The proxy returns S3-compatible error responses in XML format:
 | ContentSha256Mismatch | 400 | `XAmzContentSHA256Mismatch` | A batch-delete or multipart control request body doesn't match its `x-amz-content-sha256` header |
 | BadDigest | 400 | `BadDigest` | A batch-delete body doesn't match its `Content-MD5` or `x-amz-checksum-sha256` header |
 | BackendError | 503 | `ServiceUnavailable` | Backend object store is unreachable or returned an error |
+| BackendAuthError | 502 | `BackendAuthenticationFailed` | The backend's identity broker rejected the proxy's federated identity (AWS STS, Azure AD, GCP STS or IAM), or the proxy could not sign its assertion |
+| CredentialBrokerUnavailable | 503 | `ServiceUnavailable` | The backend's identity broker (e.g. AWS STS) could not be reached, timed out, reported a temporary fault (e.g. throttling), or sent a reply that could not be read. A broker that rejects the exchange is a `BackendAuthError` (502) instead |
 | PreconditionFailed | 412 | `PreconditionFailed` | Conditional request failed (If-Match, etc.) |
 | NotModified | 304 | `NotModified` | Conditional request — content not changed |
 | ConfigError | 500 | `InternalError` | Invalid proxy configuration |
@@ -61,3 +63,18 @@ STS errors follow the AWS STS error format:
 
 > [!NOTE]
 > For 5xx errors, the proxy returns generic messages to avoid leaking internal infrastructure details. The full error is logged server-side but not exposed to clients. For 4xx errors, descriptive messages are returned to help clients debug authentication and authorization issues.
+
+## Reading the Error in a Runtime
+
+When the gateway answers a `ProxyError` with an S3 error response (the first table above), the `ProxyResult` in `GatewayResponse::Response` keeps that error in its `error` field. Unless debug errors are on, the response body carries only the safe message, so `error` is how a runtime tells, for example, a backend failure from a registry failure, to log it or count it. It must never be sent to the client.
+
+`error` is `None` on every other response, including some that report a failure: STS error responses, which the STS route handler builds itself; any response a route handler or middleware builds itself; and a multipart or `CopyObject` error status passed through from the backend.
+
+```rust
+let response = gateway.handle_request(&req, body, collect).await;
+if let GatewayResponse::Response(result) = &response {
+    if let Some(err) = &result.error {
+        tracing::warn!(status = result.status, error = %err, "gateway error response");
+    }
+}
+```

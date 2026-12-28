@@ -49,7 +49,7 @@ Clients sign requests using standard AWS SigV4. Any S3-compatible client works w
 Like S3, the proxy refuses a header-signed request, whether signed with a long-lived key or with temporary credentials, when:
 
 - `x-amz-date` is more than 15 minutes from the proxy's clock (`403 RequestTimeTooSkewed`)
-- it carries an `x-amz-*` header that isn't in `SignedHeaders` (`403 AccessDenied`). `x-amz-cf-id`, which CloudFront adds, is exempt. Any other intermediary that adds `x-amz-*` headers must strip them before the proxy.
+- it carries an `x-amz-*` header that isn't in `SignedHeaders` (`403 AccessDenied`). Two headers are exempt: `x-amz-cf-id`, which CloudFront adds, and `x-amz-content-sha256`, whose value the signature already covers. Any other intermediary that adds `x-amz-*` headers must strip them before the proxy.
 - `SignedHeaders` doesn't include `host` (`400 InvalidRequest`)
 
 ### Presigned URLs

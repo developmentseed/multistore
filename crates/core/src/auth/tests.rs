@@ -1190,22 +1190,26 @@ fn presigned_unsigned_amz_header_is_rejected() {
             3600,
             None,
         );
-        // Would turn the presigned PUT into a CopyObject.
-        headers.insert(
-            "x-amz-copy-source",
-            "/private-bucket/secret.csv".parse().unwrap(),
-        );
-        let err = resolve_identity(
-            &http::Method::PUT,
-            "/test-bucket/upload.bin",
-            &query,
-            &headers,
-            &config,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ProxyError::AccessDenied), "{err:?}");
+        for (name, value) in [
+            // Would turn the presigned PUT into a CopyObject.
+            ("x-amz-copy-source", "/private-bucket/secret.csv"),
+            // Optional in header auth, but a presigned signature doesn't cover it.
+            ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+        ] {
+            let mut headers = headers.clone();
+            headers.insert(name, value.parse().unwrap());
+            let err = resolve_identity(
+                &http::Method::PUT,
+                "/test-bucket/upload.bin",
+                &query,
+                &headers,
+                &config,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ProxyError::AccessDenied), "{name}: {err:?}");
+        }
     });
 }
 
@@ -1500,6 +1504,22 @@ fn header_auth_with_a_second_value_for_a_signed_header_is_rejected() {
         &MockConfig::with_credential(secret),
         None,
     ));
+    assert!(
+        matches!(result, Err(ProxyError::SignatureDoesNotMatch)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn header_auth_may_leave_the_payload_hash_header_unsigned() {
+    // S3 allows it: the signature covers the value as the payload hash.
+    let signed = &["host", "x-amz-date"];
+    let result = resolve_header_auth(chrono::Utc::now(), signed, None);
+    assert!(result.is_ok(), "{result:?}");
+
+    // So changing the value still breaks the signature.
+    let changed = Some(("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"));
+    let result = resolve_header_auth(chrono::Utc::now(), signed, changed);
     assert!(
         matches!(result, Err(ProxyError::SignatureDoesNotMatch)),
         "{result:?}"

@@ -54,6 +54,7 @@ use crate::api::request::{self, HostStyle};
 use crate::api::response::{BucketList, ErrorResponse, ListAllMyBucketsResult};
 use crate::auth;
 use crate::auth::TemporaryCredentialResolver;
+use crate::backend::activity::{error_code_from_xml, object_store_answered, BackendActivity};
 use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET};
 use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
@@ -154,6 +155,8 @@ pub struct RequestMetadata {
     pub bucket: Option<String>,
     /// The IP address of the client, used for anonymous user identification.
     pub source_ip: Option<IpAddr>,
+    /// The backend calls the request made, for `CompletedRequest`.
+    pub(crate) activity: BackendActivity,
 }
 
 /// The core proxy gateway, generic over runtime primitives.
@@ -555,7 +558,11 @@ where
                         Some(dispatch_start),
                     );
                 };
-                match self.backend.forward(fwd, fwd_body).await {
+                let forwarded = metadata
+                    .activity
+                    .call(self.backend.forward(fwd, fwd_body), Result::is_ok)
+                    .await;
+                match forwarded {
                     Ok(mut resp) => {
                         resp.headers = filter_response_headers(&resp.headers);
                         let s = resp.status;
@@ -590,7 +597,9 @@ where
                 // re-read late (which would re-expose the cross-request hazard).
                 match prebuffered.take() {
                     Some(bytes) => {
-                        let result = self.handle_with_body(*pending, bytes).await;
+                        let result = self
+                            .complete_with_body(*pending, bytes, &metadata.activity)
+                            .await;
                         let s = result.status;
                         let rb = response_body_bytes(&result.body);
                         (
@@ -625,7 +634,30 @@ where
             }
         };
 
+        // S3 can answer these with a 200 whose body is an `<Error>`. Other 200s
+        // are not searched: a DeleteResult has a `<Code>` for each failed key.
+        let can_fail_in_200 = matches!(
+            metadata.operation,
+            Some(S3Operation::CopyObject { .. } | S3Operation::CompleteMultipartUpload { .. })
+        );
+
         // Fire after_dispatch on all middleware
+        let (response_headers, error_code) = match &response {
+            GatewayResponse::Forward(r) => (&r.headers, r.error_code.clone()),
+            // Every error the gateway builds, and every backend error it
+            // buffers, is already here as XML.
+            GatewayResponse::Response(r) => (
+                &r.headers,
+                match &r.body {
+                    ProxyResponseBody::Bytes(b) if status >= 400 || can_fail_in_200 => {
+                        error_code_from_xml(b)
+                    }
+                    _ => None,
+                },
+            ),
+        };
+        let deleted_keys = metadata.activity.deleted_keys();
+        let backend_time = metadata.activity.elapsed();
         let completed = CompletedRequest {
             request_id: &metadata.request_id,
             identity: metadata.identity.as_ref(),
@@ -635,6 +667,11 @@ where
             response_bytes: resp_bytes,
             request_bytes,
             was_forwarded,
+            reached_backend: backend_time.is_some(),
+            backend_time,
+            response_headers,
+            error_code: error_code.as_deref(),
+            deleted_keys: &deleted_keys,
             source_ip: metadata.source_ip,
         };
         for m in &self.middleware {
@@ -789,6 +826,12 @@ where
             }
         }
 
+        // `dispatch_operation` finds the activity in the extensions, which the
+        // context carries through the middleware chain.
+        let activity = BackendActivity::default();
+        let mut extensions = http::Extensions::new();
+        extensions.insert(activity.clone());
+
         // Build middleware context
         let ctx = DispatchContext {
             identity: &identity,
@@ -799,7 +842,7 @@ where
             request_id: &request_id,
             list_rewrite: resolved.as_ref().and_then(|r| r.list_rewrite.as_ref()),
             display_name: resolved.as_ref().and_then(|r| r.display_name.as_deref()),
-            extensions: http::Extensions::new(),
+            extensions,
         };
 
         let next = Next::new(&self.middleware, self);
@@ -809,6 +852,7 @@ where
             operation: Some(operation.clone()),
             bucket: operation.bucket().map(str::to_string),
             source_ip: req.source_ip,
+            activity,
         };
 
         match next.run(ctx).await {
@@ -837,7 +881,12 @@ where
                 }
                 (action, metadata)
             }
-            Err(err) => self.error_result(err, req.path, &request_id, req.source_ip),
+            // Keep the metadata: a list or copy can fail after the backend
+            // answered, and `after_dispatch` must still see what it was.
+            Err(err) => {
+                let (action, _) = self.error_result(err, req.path, &request_id, req.source_ip);
+                (action, metadata)
+            }
         }
     }
 
@@ -862,6 +911,7 @@ where
             operation: None,
             bucket: None,
             source_ip,
+            activity: BackendActivity::default(),
         };
         (
             HandlerAction::Response(error_response(&err, path, request_id, self.debug_errors)),
@@ -878,15 +928,27 @@ where
     ///
     /// Refuses a body that doesn't match the request's `x-amz-content-sha256`.
     pub async fn handle_with_body(&self, pending: PendingRequest, body: Bytes) -> ProxyResult {
+        self.complete_with_body(pending, body, &BackendActivity::default())
+            .await
+    }
+
+    /// [`handle_with_body`](Self::handle_with_body), noting its backend calls
+    /// on `activity`.
+    async fn complete_with_body(
+        &self,
+        pending: PendingRequest,
+        body: Bytes,
+        activity: &BackendActivity,
+    ) -> ProxyResult {
         let result = match (
             check_body_hash(&pending.original_headers, &body),
             &pending.operation,
         ) {
             (Err(err), _) => Err(err),
             (Ok(()), S3Operation::DeleteObjects { .. }) => {
-                self.execute_delete_objects(&pending, body).await
+                self.execute_delete_objects(&pending, body, activity).await
             }
-            (Ok(()), _) => self.execute_multipart(&pending, body).await,
+            (Ok(()), _) => self.execute_multipart(&pending, body, activity).await,
         };
         match result {
             Ok(result) => {
@@ -923,6 +985,11 @@ where
         let list_rewrite = ctx.list_rewrite;
         let request_id = ctx.request_id;
         let operation = ctx.operation;
+        let activity = ctx
+            .extensions
+            .get::<BackendActivity>()
+            .cloned()
+            .unwrap_or_default();
 
         // ListBuckets has no bucket config — handle it first.
         if matches!(operation, S3Operation::ListBuckets) {
@@ -1064,6 +1131,7 @@ where
                         raw_query.as_deref(),
                         list_rewrite,
                         ctx.display_name,
+                        &activity,
                     )
                     .await?;
                 Ok(HandlerAction::Response(result))
@@ -1147,6 +1215,7 @@ where
                         src_key,
                         src_version.as_deref(),
                         original_headers,
+                        &activity,
                     )
                     .await?;
                 Ok(HandlerAction::Response(result))
@@ -1320,6 +1389,7 @@ where
         raw_query: Option<&str>,
         list_rewrite: Option<&ListRewrite>,
         display_name: Option<&str>,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         let store = self.backend.create_paginated_store(config)?;
 
@@ -1370,7 +1440,9 @@ where
             ..Default::default()
         };
 
-        let paginated = store.list_paginated(prefix, opts).await?;
+        let paginated = activity
+            .call(store.list_paginated(prefix, opts), object_store_answered)
+            .await?;
 
         // Build S3 XML response from paginated result
         let bucket_name = display_name.unwrap_or(&config.name);
@@ -1431,6 +1503,7 @@ where
         &self,
         pending: &PendingRequest,
         body: Bytes,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         let backend_url = build_backend_url(&pending.bucket_config, &pending.operation)?;
 
@@ -1484,9 +1557,11 @@ where
             &payload_hash,
         )?;
 
-        let raw_resp = self
-            .backend
-            .send_raw(method, backend_url, headers, body)
+        let raw_resp = activity
+            .call(
+                self.backend.send_raw(method, backend_url, headers, body),
+                Result::is_ok,
+            )
             .await?;
 
         tracing::debug!(status = raw_resp.status, "multipart backend response");
@@ -1495,6 +1570,7 @@ where
             status: raw_resp.status,
             headers: filter_response_headers(&raw_resp.headers),
             body: ProxyResponseBody::from_bytes(raw_resp.body),
+            error: None,
         })
     }
 
@@ -1510,6 +1586,7 @@ where
         &self,
         pending: &PendingRequest,
         body: Bytes,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         use crate::api::delete;
 
@@ -1523,6 +1600,7 @@ where
 
         // Partition keys by per-key authorization.
         let mut allowed_backend: Vec<String> = Vec::new();
+        let mut allowed_client: Vec<String> = Vec::new();
         let mut errors: Vec<delete::DeleteError> = Vec::new();
         for key in request.keys() {
             if self
@@ -1531,6 +1609,7 @@ where
                 .await
             {
                 allowed_backend.push(apply_backend_prefix(config, key));
+                allowed_client.push(key.to_string());
             } else {
                 errors.push(delete::DeleteError {
                     key: key.to_string(),
@@ -1566,9 +1645,13 @@ where
                 &payload_hash,
             )?;
 
-            let raw_resp = self
-                .backend
-                .send_raw(Method::POST, backend_url, headers, backend_body)
+            activity.deleting(allowed_client);
+            let raw_resp = activity
+                .call(
+                    self.backend
+                        .send_raw(Method::POST, backend_url, headers, backend_body),
+                    Result::is_ok,
+                )
                 .await?;
 
             tracing::debug!(status = raw_resp.status, "batch delete backend response");
@@ -1617,6 +1700,7 @@ where
     /// The backend's `CopyObjectResult` XML (and any 4xx/5xx, including the
     /// "error embedded in a 200" case) is passed straight through: it carries
     /// only an ETag + LastModified, neither of which needs rewriting.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_copy(
         &self,
         dest_config: &BucketConfig,
@@ -1625,6 +1709,7 @@ where
         src_key: &str,
         src_version: Option<&str>,
         original_headers: &HeaderMap,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         // ponytail: cross-store copy rejected, not streamed. A native S3 copy
         // needs one endpoint that can read the source and write the
@@ -1668,9 +1753,12 @@ where
             &payload_hash,
         )?;
 
-        let raw_resp = self
-            .backend
-            .send_raw(Method::PUT, backend_url, headers, Bytes::new())
+        let raw_resp = activity
+            .call(
+                self.backend
+                    .send_raw(Method::PUT, backend_url, headers, Bytes::new()),
+                Result::is_ok,
+            )
             .await?;
 
         tracing::debug!(status = raw_resp.status, "copy backend response");
@@ -1679,6 +1767,7 @@ where
             status: raw_resp.status,
             headers: filter_response_headers(&raw_resp.headers),
             body: ProxyResponseBody::from_bytes(raw_resp.body),
+            error: None,
         })
     }
 }
@@ -1841,7 +1930,10 @@ fn check_body_digests(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError
 
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
     let xml = ErrorResponse::from_proxy_error(err, resource, request_id, debug).to_xml();
-    ProxyResult::xml(err.status_code(), xml)
+    ProxyResult {
+        error: Some(err.clone()),
+        ..ProxyResult::xml(err.status_code(), xml)
+    }
 }
 
 /// Build an object_store Path from a bucket config and client-visible key.
