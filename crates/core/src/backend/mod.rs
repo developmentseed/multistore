@@ -14,6 +14,7 @@
 //! The [`request_signer`] submodule handles outbound SigV4 request signing.
 //! The [`multipart`] submodule builds URLs and signs multipart upload requests.
 
+pub(crate) mod activity;
 pub mod multipart;
 pub mod request_signer;
 pub mod url_signer;
@@ -23,6 +24,7 @@ use crate::error::ProxyError;
 use crate::maybe_send::{MaybeSend, MaybeSync};
 use crate::route_handler::ForwardRequest;
 use crate::types::{BackendType, BucketConfig};
+pub use activity::error_code_from_xml;
 use bytes::Bytes;
 use http::HeaderMap;
 use object_store::aws::AmazonS3Builder;
@@ -108,6 +110,11 @@ pub struct ForwardResponse<S> {
     pub body: S,
     /// Content length reported by the backend, if known.
     pub content_length: Option<u64>,
+    /// The S3 error code of an error response, for example `NoSuchKey`. The
+    /// core never reads `body`, so only the runtime can fill this in, with
+    /// [`error_code_from_xml`]. `None` on success, on a `HEAD` (no body), and
+    /// from a runtime that does not read error bodies.
+    pub error_code: Option<String>,
 }
 
 /// Wrapper around provider-specific `object_store` builders.
