@@ -30,10 +30,7 @@ pub trait CredentialExchange<H: HttpExchange>:
 ///
 /// Reads both shapes in use: an OAuth error (`{"error": "invalid_grant",
 /// "error_description": "…"}`) and a Google API error (`{"error": {"status":
-/// "PERMISSION_DENIED", "message": "…"}}`). A rejection is a
-/// [`StsError`](OidcProviderError::StsError), as for AWS STS. A code that
-/// reports a temporary fault is an
-/// [`ExchangeError`](OidcProviderError::ExchangeError), so it stays retryable.
+/// "PERMISSION_DENIED", "message": "…"}}`).
 #[cfg(any(feature = "azure", feature = "gcp"))]
 fn error_document(reply: &serde_json::Value) -> Option<OidcProviderError> {
     let err = reply.get("error")?;
@@ -47,13 +44,5 @@ fn error_document(reply: &serde_json::Value) -> Option<OidcProviderError> {
         .or(err["message"].as_str())
         .map_or_else(|| err.to_string(), str::to_string);
 
-    Some(match code.as_str() {
-        "temporarily_unavailable"
-        | "server_error"
-        | "UNAVAILABLE"
-        | "INTERNAL"
-        | "RESOURCE_EXHAUSTED"
-        | "DEADLINE_EXCEEDED" => OidcProviderError::ExchangeError(format!("{code}: {message}")),
-        _ => OidcProviderError::StsError { code, message },
-    })
+    Some(OidcProviderError::StsError { code, message })
 }
