@@ -139,7 +139,8 @@ pub fn verify_sigv4_signature(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     check_request_time(amz_date)?;
-    check_amz_headers_signed(headers, auth)?;
+    // The signature already covers this header's value, as `payload_hash`.
+    check_amz_headers_signed(headers, auth, &["x-amz-content-sha256"])?;
 
     let canonical_query = canonicalize_query_string(query_string);
     verify_signed(
@@ -173,7 +174,7 @@ pub fn verify_sigv4_presigned(
     secret_access_key: &str,
 ) -> Result<bool, ProxyError> {
     check_presigned_window(&presigned.amz_date, presigned.expires)?;
-    check_amz_headers_signed(headers, &presigned.auth)?;
+    check_amz_headers_signed(headers, &presigned.auth, &[])?;
 
     // Canonical query is every param except the signature itself, sorted.
     let canonical_query = canonicalize_query_string(
@@ -254,10 +255,16 @@ fn check_presigned_window(amz_date: &str, expires_secs: u64) -> Result<(), Proxy
 ///
 /// `x-amz-cf-id` is exempt, as in S3: CloudFront (and edge-optimized API
 /// Gateway) adds it to every origin request.
-fn check_amz_headers_signed(headers: &HeaderMap, auth: &SigV4Auth) -> Result<(), ProxyError> {
+/// `optional` names further headers that may be left unsigned.
+fn check_amz_headers_signed(
+    headers: &HeaderMap,
+    auth: &SigV4Auth,
+    optional: &[&str],
+) -> Result<(), ProxyError> {
     if let Some(name) = headers.keys().map(|k| k.as_str()).find(|name| {
         name.starts_with("x-amz-")
             && *name != "x-amz-cf-id"
+            && !optional.contains(name)
             && !auth.signed_headers.iter().any(|h| h == name)
     }) {
         tracing::warn!(

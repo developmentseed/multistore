@@ -119,7 +119,7 @@ The `ProxyGateway` owns S3 request parsing, identity resolution, and bucket auth
    - Virtual-hosted: `GET /key` with `Host: bucket.s3.example.com` → same operation
 2. **Resolve identity** via the `CredentialRegistry` — verifies SigV4 signatures against stored or sealed credentials
 3. **Resolve bucket** via the `BucketRegistry` — looks up the bucket config and authorizes the caller
-4. **Dispatch** the operation based on type (forward, list, or body-bearing — multipart and batch delete)
+4. **Dispatch** the operation based on type (forward, list, or body-bearing — batch delete)
 
 Custom `BucketRegistry` implementations can provide entirely different authorization logic, namespace mapping, or dynamic bucket configuration.
 
@@ -129,11 +129,12 @@ The gateway takes the resolved bucket config and dispatches it based on the S3 o
 
 ### `Forward(ForwardResponse<S>)`
 
-Used for: **GET, HEAD, PUT, DELETE**
+Used for: **GET, HEAD, PUT, DELETE, and multipart operations**
 
-The handler generates a presigned URL using the backend's `Signer`, then the core calls the runtime-provided `ProxyBackend::forward` to execute the HTTP request. `forward` returns a `ForwardResponse<ResponseBody>` with the backend's status, headers, content length, and an opaque streaming body. The core observes the response metadata (status, content length) and fires `after_dispatch` callbacks on all middleware before returning the response to the runtime. The response body type is the `ProxyBackend::ResponseBody` associated type (and the request body the `ProxyBackend::Body` associated type) — on CF Workers `ResponseBody` is a `web_sys::Response` (zero-copy), on native runtimes it's a `reqwest::Response` or similar.
+The handler generates a presigned URL using the backend's `Signer`, or a request re-signed with the backend credentials, then the core calls the runtime-provided `ProxyBackend::forward` to execute the HTTP request. `forward` returns a `ForwardResponse<ResponseBody>` with the backend's status, headers, content length, and an opaque streaming body. The core observes the response metadata (status, content length) and fires `after_dispatch` callbacks on all middleware before returning the response to the runtime. The response body type is the `ProxyBackend::ResponseBody` associated type (and the request body the `ProxyBackend::Body` associated type) — on CF Workers `ResponseBody` is a `web_sys::Response` (zero-copy), on native runtimes it's a `reqwest::Response` or similar.
 
 - Presigned URL TTL: 300 seconds
+- On an error response, a runtime can set `ForwardResponse::error_code` from the body with `error_code_from_xml`. The Cloudflare Workers backend reads up to 64 KiB of a copy of the body for this, for at most one second; the client still gets the original stream. S3 can also report a failed `CompleteMultipartUpload` inside a `200`, so runtimes read those responses to the end first (`ForwardRequest::can_fail_in_200`).
 - Headers forwarded: `range`, `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since`, `content-type`, `content-length`, `content-md5`, `content-encoding`, `content-disposition`, `cache-control`, `x-amz-content-sha256`
 - `ForwardRequest::accept_encoding` gives the `Accept-Encoding` a runtime should send the backend: `br, gzip` on non-ranged reads (GET/HEAD), so a runtime that would otherwise decode stored `Content-Encoding` bodies passes them through. Runtimes opt in by sending it; only the Cloudflare Workers backend does.
 
@@ -153,6 +154,8 @@ This operation needs the request body: it holds the key list, and each key is au
 
 The client's signature covers the `x-amz-content-sha256` header, not the body itself. So before acting on the body, the gateway hashes it and refuses a mismatch with `400 XAmzContentSHA256Mismatch`. Requests signed with `UNSIGNED-PAYLOAD` skip this check, as in S3. The body must also match its `Content-MD5` and `x-amz-checksum-sha256` headers when they are present (`400 BadDigest`), because the backend is sent a rebuilt body and can't check them. CRC and SHA-1 checksums on a batch delete aren't checked. Streamed writes are checked by the backend instead: see [writes and request headers](../reference/operations.md#writes-and-request-headers).
 
+The client's signature covers the `x-amz-content-sha256` header, not the body itself. So before acting on the body, the gateway hashes it and refuses a mismatch with `400 XAmzContentSHA256Mismatch`. Requests signed with `UNSIGNED-PAYLOAD` skip this check, as in S3. A `DeleteObjects` body must also match its `Content-MD5` and `x-amz-checksum-sha256` headers when they are present (`400 BadDigest`), because the backend is sent a rebuilt body and can't check them. CRC and SHA-1 checksums on a batch delete aren't checked. Bodies that are streamed (`PutObject`, `UploadPart`) aren't checked, because their hash is only known once they have been forwarded.
+
 For lower-level control, `ProxyGateway::handle` returns the raw three-variant `HandlerAction`, and runtimes call `handle_with_body()` themselves.
 
 > [!WARNING]
@@ -160,7 +163,7 @@ For lower-level control, `ProxyGateway::handle` returns the raw three-variant `H
 
 ## Outbound User-Agent
 
-All outbound requests to backend object stores include a `User-Agent` header identifying multistore as the caller. This applies to both presigned URL forwards (GET, HEAD, PUT, single-object DELETE) and raw signed requests (multipart operations and batch delete).
+All outbound requests to backend object stores include a `User-Agent` header identifying multistore as the caller. This applies to both presigned URL forwards (GET, HEAD, PUT, single-object DELETE) and signed requests (multipart, batch delete and copy).
 
 The default value is `multistore/{version}`, where `{version}` is derived from the crate version (`CARGO_PKG_VERSION`) — e.g. `multistore/0.4.0`. Override it via the gateway builder to include your application name:
 

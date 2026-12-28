@@ -4,7 +4,9 @@ use bytes::Bytes;
 use http::HeaderMap;
 use lambda_http::Body;
 use multistore::backend::ForwardResponse;
-use multistore::backend::{build_signer, create_builder, ProxyBackend, RawResponse};
+use multistore::backend::{
+    build_signer, create_builder, error_code_from_xml, ProxyBackend, RawResponse,
+};
 use multistore::error::ProxyError;
 use multistore::route_handler::ForwardRequest;
 use multistore::types::BucketConfig;
@@ -55,6 +57,7 @@ impl ProxyBackend for LambdaBackend {
         request: ForwardRequest,
         body: Body,
     ) -> Result<ForwardResponse<Self::ResponseBody>, ProxyError> {
+        let can_fail_in_200 = request.can_fail_in_200();
         let mut req_builder = self
             .client
             .request(request.method.clone(), request.url.as_str());
@@ -88,11 +91,16 @@ impl ProxyBackend for LambdaBackend {
             .await
             .map_err(|e| ProxyError::Internal(format!("failed to read backend response: {e}")))?;
 
+        let error_code = (status >= 400 || can_fail_in_200)
+            .then(|| error_code_from_xml(&body_bytes))
+            .flatten();
+
         Ok(ForwardResponse {
             status,
             headers,
             body: Body::Binary(body_bytes.to_vec()),
             content_length,
+            error_code,
         })
     }
 
