@@ -48,8 +48,11 @@ pub trait ProxyBackend: Clone + MaybeSend + MaybeSync + 'static {
     /// The request body type accepted by [`forward()`](Self::forward).
     type Body: MaybeSend + 'static;
 
-    /// Execute a presigned [`ForwardRequest`] against the backend and return
-    /// the response with a streaming body.
+    /// Execute a [`ForwardRequest`] against the backend and return the
+    /// response with a streaming body.
+    ///
+    /// Send `body` for both `PUT` and `POST`: completing a multipart upload is
+    /// a `POST` whose body lists the parts.
     fn forward(
         &self,
         request: ForwardRequest,

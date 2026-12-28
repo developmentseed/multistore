@@ -12,16 +12,16 @@
 | DeleteObjects | `POST /{bucket}?delete` | NeedsBody | Batch-delete up to 1000 keys (`aws s3 rm --recursive`, `delete_objects`) |
 | ListBucket | `GET /{bucket}` | Response | List objects in a bucket (ListObjectsV1 and V2) |
 | ListBuckets | `GET /` | Response | List all virtual buckets |
-| CreateMultipartUpload | `POST /{bucket}/{key}?uploads` | NeedsBody | Initiate a multipart upload |
-| UploadPart | `PUT /{bucket}/{key}?partNumber=N&uploadId=ID` | NeedsBody | Upload a part |
-| CompleteMultipartUpload | `POST /{bucket}/{key}?uploadId=ID` | NeedsBody | Complete a multipart upload |
-| AbortMultipartUpload | `DELETE /{bucket}/{key}?uploadId=ID` | NeedsBody | Abort a multipart upload |
+| CreateMultipartUpload | `POST /{bucket}/{key}?uploads` | Forward | Initiate a multipart upload |
+| UploadPart | `PUT /{bucket}/{key}?partNumber=N&uploadId=ID` | Forward | Upload a part |
+| CompleteMultipartUpload | `POST /{bucket}/{key}?uploadId=ID` | Forward | Complete a multipart upload |
+| AbortMultipartUpload | `DELETE /{bucket}/{key}?uploadId=ID` | Forward | Abort a multipart upload |
 
 ### Dispatch Types
 
-- **Forward** — A presigned URL is generated and returned to the runtime, which executes it with its native HTTP client. Bodies stream directly between client and backend without buffering.
+- **Forward** — A presigned URL, or a request re-signed with the backend credentials, is returned to the runtime, which executes it with its native HTTP client. Bodies stream directly between client and backend without buffering.
 - **Response** — The handler builds a complete response (XML for LIST, error responses) and returns it. No presigned URL involved.
-- **NeedsBody** — The runtime collects the request body, then the handler signs and sends the request via raw HTTP (`backend.send_raw()`). Used by multipart and batch delete.
+- **NeedsBody** — The runtime collects the request body, then the handler signs and sends the request via raw HTTP (`backend.send_raw()`). Used by batch delete.
 
 ### Batch delete authorization
 
@@ -52,21 +52,23 @@ let req = RequestInfo::new(&method, &rewrite.path, query, &headers, None)
 
 ### Writes and request headers
 
-`PutObject` forwards the request body plus standard HTTP entity headers (`Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires`, `Content-MD5`) and the conditional-write preconditions (`If-Match`, `If-None-Match`) to a presigned URL. S3 applies all of these even though they are not part of the (host-only) presigned signature. `x-amz-*` headers (user metadata `x-amz-meta-*`, storage class, tagging, ACLs, SSE, checksum headers such as `x-amz-checksum-*`, and the `x-amz-copy-source-if-*` copy preconditions) are **not** forwarded: S3 rejects unsigned `x-amz-*` headers on presigned requests, and the proxy presigns over `host` only. Supporting those headers requires a header-signing forward path — see the design note in `.plans/`.
+**Payload hashes.** When the client signed a SHA-256 of the body (`x-amz-content-sha256`), the proxy signs the backend request with the same hash, so the backend refuses a body that doesn't match. This covers `PutObject`, `UploadPart` and the multipart control requests on S3 backends, without the proxy buffering or hashing anything. The error is the backend's own: S3 returns `400 XAmzContentSHA256Mismatch`, while RustFS returns `400 BadDigest`, or `500 InternalError` for `CompleteMultipartUpload`. A backend that ignores the hash gives no protection. Batch delete is checked by the proxy itself, because the backend is sent a rebuilt body.
+
+`PutObject` forwards the request body plus standard HTTP entity headers (`Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires`, `Content-MD5`) and the conditional-write preconditions (`If-Match`, `If-None-Match`) to the backend. S3 applies all of these even when they are not signed. `x-amz-*` headers (user metadata `x-amz-meta-*`, storage class, tagging, ACLs, SSE, and the `x-amz-copy-source-if-*` copy preconditions) are **not** forwarded. S3 rejects unsigned `x-amz-*` headers, so a presigned `PutObject` can't carry them. The re-signed path, used when the client signed a payload hash, forwards and signs the `x-amz-checksum-*` headers but not the others yet — see the design note in `.plans/`.
 
 **Conditional writes.** `If-Match` / `If-None-Match` are enforced by the backend: a write with a stale or wrong ETag fails with **412 Precondition Failed** (and `If-None-Match: *` fails when the object already exists) instead of silently clobbering. This is the compare-and-swap that native Zarr/Icechunk writers rely on to protect refs from concurrent commits, and it holds across every write path that produces an object:
 
-- **`PutObject`, presigned path** — plain bodies; preconditions forwarded unsigned (S3 applies them anyway).
+- **`PutObject`, plain bodies** — presigned, or re-signed when the client signed a payload hash; preconditions forwarded unsigned (S3 applies them anyway).
 - **`PutObject`, `aws-chunked` streaming path** — what AWS SDKs and the CLI use by default; preconditions forwarded *and* signed via the header-signing re-sign.
-- **`CompleteMultipartUpload`** — the request that materializes a multipart object; preconditions forwarded (and signed, like all headers on the raw multipart path), so large multipart writes get the same guarantee.
+- **`CompleteMultipartUpload`** — the request that materializes a multipart object; preconditions forwarded unsigned, so large multipart writes get the same guarantee.
 
 Either way the backend's 412 passes through unchanged.
 
 **SSE-C and named KMS keys are rejected on writes.** A `PutObject`, `CreateMultipartUpload` or `UploadPart` carrying any `x-amz-server-side-encryption-customer-*`, `x-amz-server-side-encryption-aws-kms-key-id` or `x-amz-server-side-encryption-context` parameter, as a header or in the query string, returns `501 NotImplemented`. The other dropped `x-amz-*` headers lose a setting; dropping these changes the encryption itself. An SSE-C object would be stored unencrypted, and a named KMS key would be replaced by the bucket default, so principals that key's policy excludes could read the object. Either way the client would get a `200` and believe its choice was applied. Supporting these would take:
 
 - **`aws-chunked` `PutObject` and `UploadPart`**: add the `x-amz-server-side-encryption*` headers to `AWS_CHUNKED_FORWARD_HEADERS` (this path signs every forwarded header).
-- **Multipart control requests**: forward the same headers on `CreateMultipartUpload` in `execute_multipart` (also a signing path).
-- **Presigned `PutObject`**: plain-body writes can't carry them, because S3 rejects unsigned `x-amz-*` headers on presigned URLs. Route such a plain PUT through a header-signing forward instead.
+- **Re-signed `PutObject`, `UploadPart` and `CreateMultipartUpload`**: add the same headers to `is_plain_write_header` (also a signing path).
+- **Presigned `PutObject`**: plain-body writes can't carry them, because S3 rejects unsigned `x-amz-*` headers on presigned URLs. Route such a plain PUT through the re-signed path instead.
 - **Reads and copies**: forward the customer-key headers on `GetObject`/`HeadObject` (presigned today, so the same constraint applies) and the `x-amz-copy-source-server-side-encryption-customer-*` headers on `CopyObject`.
 - **Tests**: MinIO refuses SSE-C over plain HTTP, so regressions need a real-S3 smoke test.
 

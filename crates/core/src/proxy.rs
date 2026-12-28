@@ -17,12 +17,13 @@
 //!
 //! 1. **`resolve_request`** — parses the S3 operation, resolves identity,
 //!    authorizes via the bucket registry, and decides the action:
-//!    - GET/HEAD/PUT/DELETE → [`HandlerAction::Forward`] with a presigned URL
+//!    - GET/HEAD/PUT/DELETE and multipart → [`HandlerAction::Forward`] with a
+//!      presigned URL or a re-signed request
 //!    - LIST → [`HandlerAction::Response`] with XML body
-//!    - Multipart → [`HandlerAction::NeedsBody`] (body required)
+//!    - Batch delete → [`HandlerAction::NeedsBody`] (body required)
 //!    - Errors/synthetic → [`HandlerAction::Response`]
 //!
-//! 2. **`handle_with_body`** — completes multipart operations once the body arrives.
+//! 2. **`handle_with_body`** — completes a batch delete once the body arrives.
 //!
 //! ## Runtime integration
 //!
@@ -110,18 +111,39 @@ const AWS_CHUNKED_FORWARD_HEADERS: &[&str] = &[
     "if-none-match",
 ];
 
-/// Headers forwarded (and signed) when streaming a *plain* (non-aws-chunked)
-/// `UploadPart` with `UNSIGNED-PAYLOAD`. The checksum headers are signed so S3
-/// still validates part integrity even though the payload itself is unsigned.
-const PLAIN_PART_FORWARD_HEADERS: &[&str] = &[
-    "content-type",
-    "content-md5",
-    "x-amz-sdk-checksum-algorithm",
-    "x-amz-checksum-crc32",
-    "x-amz-checksum-crc32c",
-    "x-amz-checksum-crc64nvme",
-    "x-amz-checksum-sha1",
-    "x-amz-checksum-sha256",
+/// Whether [`AWS_CHUNKED_FORWARD_HEADERS`] lists this header.
+fn is_aws_chunked_header(name: &str) -> bool {
+    AWS_CHUNKED_FORWARD_HEADERS.contains(&name)
+}
+
+/// Whether a header is forwarded (and signed) on a re-signed write that isn't
+/// aws-chunked: `PutObject`, `UploadPart` and the multipart control requests.
+///
+/// AWS SDKs send CRC32 checksums by default. S3 only accepts those headers when
+/// they are signed, and a multipart upload whose parts have checksums but whose
+/// create or complete request doesn't fails with `InvalidPart`.
+fn is_plain_write_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type" | "content-md5" | "x-amz-sdk-checksum-algorithm"
+    ) || name.starts_with("x-amz-checksum-")
+}
+
+/// Conditional-write preconditions, forwarded with the request that creates the
+/// object so the backend can return 412.
+const PRECONDITION_HEADERS: &[&str] = &["if-match", "if-none-match"];
+
+/// Entity headers a re-signed `PutObject` forwards unsigned, as the presigned
+/// path does: S3 applies them either way, and a runtime that rewrites one can't
+/// break the signature.
+const PUT_UNSIGNED_HEADERS: &[&str] = &[
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "cache-control",
+    "expires",
+    "if-match",
+    "if-none-match",
 ];
 
 // Re-export types that were historically defined here for backwards compatibility.
@@ -341,13 +363,13 @@ where
         Ok(())
     }
 
-    /// Whether this operation's body must be buffered before forwarding
-    /// (multipart control ops + batch delete, which parse the body to authorize
-    /// or re-sign it). Pure and synchronous — the classification comes straight
-    /// from the parsed S3 operation with no I/O — so `handle_request` can read
-    /// the body in the request's own I/O context ahead of any cross-request
-    /// await. PutObject and UploadPart stream zero-copy and are excluded; this
-    /// set must stay in sync with the `NeedsBody` arms of `dispatch_operation`.
+    /// Whether this operation's body must be buffered before forwarding (batch
+    /// delete, which parses the body to authorize each key). Pure and
+    /// synchronous — the classification comes straight from the parsed S3
+    /// operation with no I/O — so `handle_request` can read the body in the
+    /// request's own I/O context ahead of any cross-request await. Every other
+    /// write streams zero-copy and is excluded; this set must stay in sync with
+    /// the `NeedsBody` arms of `dispatch_operation`.
     fn op_needs_buffered_body(&self, req: &RequestInfo<'_>) -> bool {
         let host_style = determine_host_style(req.headers, self.virtual_host_domain.as_deref());
         matches!(
@@ -359,10 +381,7 @@ where
                 host_style,
                 req.copy_source,
             ),
-            Ok(S3Operation::CreateMultipartUpload { .. }
-                | S3Operation::CompleteMultipartUpload { .. }
-                | S3Operation::AbortMultipartUpload { .. }
-                | S3Operation::DeleteObjects { .. })
+            Ok(S3Operation::DeleteObjects { .. })
         )
     }
 
@@ -486,14 +505,14 @@ where
             };
         }
 
-        // Buffered-body operations (multipart control ops + batch delete) must
-        // have their body read in THIS request's I/O context, before
-        // resolution's cross-request awaits (bucket lookup, STS exchange). On
-        // Cloudflare Workers the wasm-bindgen futures queue is shared across
-        // concurrent requests, so a body read deferred past an await can resume
-        // under a different request's I/O context and fail with "Cannot perform
-        // I/O on behalf of a different request". PutObject/UploadPart stream
-        // zero-copy and are excluded by the classifier.
+        // Buffered-body operations (batch delete) must have their body read in
+        // THIS request's I/O context, before resolution's cross-request awaits
+        // (bucket lookup, STS exchange). On Cloudflare Workers the wasm-bindgen
+        // futures queue is shared across concurrent requests, so a body read
+        // deferred past an await can resume under a different request's I/O
+        // context and fail with "Cannot perform I/O on behalf of a different
+        // request". Other writes stream zero-copy and are excluded by the
+        // classifier.
         let mut body = Some(body);
         let mut prebuffered: Option<Bytes> = None;
         if self.op_needs_buffered_body(req) {
@@ -831,7 +850,7 @@ where
                     HandlerAction::NeedsBody(_) => {
                         tracing::debug!(
                             request_id = %request_id,
-                            "request needs body (multipart)"
+                            "request needs body (batch delete)"
                         );
                     }
                 }
@@ -872,21 +891,15 @@ where
     /// Phase 2: Complete a body-bearing operation with the materialized body.
     ///
     /// Called by the runtime after materializing the body for a `NeedsBody`
-    /// action — multipart operations and batch delete. Middleware is not re-run
+    /// action (batch delete). Middleware is not re-run
     /// here — it already executed during phase 1 when the `NeedsBody` action was
     /// produced.
     ///
     /// Refuses a body that doesn't match the request's `x-amz-content-sha256`.
     pub async fn handle_with_body(&self, pending: PendingRequest, body: Bytes) -> ProxyResult {
-        let result = match (
-            check_body_hash(&pending.original_headers, &body),
-            &pending.operation,
-        ) {
-            (Err(err), _) => Err(err),
-            (Ok(()), S3Operation::DeleteObjects { .. }) => {
-                self.execute_delete_objects(&pending, body).await
-            }
-            (Ok(()), _) => self.execute_multipart(&pending, body).await,
+        let result = match check_body_hash(&pending.original_headers, &body) {
+            Ok(()) => self.execute_delete_objects(&pending, body).await,
+            Err(err) => Err(err),
         };
         match result {
             Ok(result) => {
@@ -943,16 +956,6 @@ where
             .as_deref()
             .expect("bucket_config must be set for bucket-targeted operations");
 
-        // The deferred-body operations (UploadPart/multipart/batch-delete) all
-        // build the same pending request from the current context.
-        let pending = || PendingRequest {
-            operation: operation.clone(),
-            bucket_config: bucket_config.clone(),
-            original_headers: original_headers.clone(),
-            request_id: request_id.to_string(),
-            identity: ctx.identity.clone(),
-        };
-
         match operation {
             S3Operation::GetObject { key, .. } => {
                 let fwd = self
@@ -1003,6 +1006,22 @@ where
                     .try_streaming_forward(bucket_config, operation, original_headers, request_id)
                     .await?
                 {
+                    return Ok(HandlerAction::Forward(fwd));
+                }
+                // A presigned URL can't carry the client's payload hash, so
+                // re-sign when there is one for the backend to check.
+                if let Some(hash) =
+                    signed_payload_hash(original_headers).filter(|_| bucket_config.is_s3_backend())
+                {
+                    let fwd = self.build_streaming_forward(
+                        bucket_config,
+                        operation,
+                        hash,
+                        is_plain_write_header,
+                        PUT_UNSIGNED_HEADERS,
+                        original_headers,
+                        request_id,
+                    )?;
                     return Ok(HandlerAction::Forward(fwd));
                 }
                 let fwd = self
@@ -1068,42 +1087,43 @@ where
                     .await?;
                 Ok(HandlerAction::Response(result))
             }
-            // UploadPart carries the part body. aws-chunked parts re-sign and
-            // stream; a plain part streams too, via UNSIGNED-PAYLOAD header
-            // signing — never buffered. Buffering a part would materialize it
-            // into memory and, on Workers, defer the body read past the
-            // resolution awaits into another request's I/O context.
-            S3Operation::UploadPart { .. } => {
-                Self::require_s3_backend(bucket_config)?;
-                self.check_upload_size(original_headers)?;
-                if let Some(fwd) = self
-                    .try_streaming_forward(bucket_config, operation, original_headers, request_id)
-                    .await?
-                {
-                    return Ok(HandlerAction::Forward(fwd));
-                }
-                // Plain (non-aws-chunked) part: stream it with UNSIGNED-PAYLOAD,
-                // forwarding+signing the checksum headers so S3 still validates
-                // part integrity. Mirrors PutObject's streaming write.
-                let fwd = self
-                    .build_streaming_forward(
-                        bucket_config,
-                        operation,
-                        UNSIGNED_PAYLOAD,
-                        PLAIN_PART_FORWARD_HEADERS,
-                        original_headers,
-                        request_id,
-                    )
-                    .await?;
-                Ok(HandlerAction::Forward(fwd))
-            }
-            // Multipart control operations carry only a small (XML or empty)
-            // body, which is buffered and re-signed.
-            S3Operation::CreateMultipartUpload { .. }
+            // Multipart requests re-sign and stream, never buffered. Buffering
+            // a part would materialize it into memory and, on Workers, defer
+            // the body read past the resolution awaits into another request's
+            // I/O context.
+            S3Operation::UploadPart { .. }
+            | S3Operation::CreateMultipartUpload { .. }
             | S3Operation::CompleteMultipartUpload { .. }
             | S3Operation::AbortMultipartUpload { .. } => {
                 Self::require_s3_backend(bucket_config)?;
-                Ok(HandlerAction::NeedsBody(Box::new(pending())))
+                if matches!(operation, S3Operation::UploadPart { .. }) {
+                    self.check_upload_size(original_headers)?;
+                    if let Some(fwd) = self
+                        .try_streaming_forward(
+                            bucket_config,
+                            operation,
+                            original_headers,
+                            request_id,
+                        )
+                        .await?
+                    {
+                        return Ok(HandlerAction::Forward(fwd));
+                    }
+                }
+                let unsigned = match operation {
+                    S3Operation::CompleteMultipartUpload { .. } => PRECONDITION_HEADERS,
+                    _ => &[],
+                };
+                let fwd = self.build_streaming_forward(
+                    bucket_config,
+                    operation,
+                    signed_payload_hash(original_headers).unwrap_or(UNSIGNED_PAYLOAD),
+                    is_plain_write_header,
+                    unsigned,
+                    original_headers,
+                    request_id,
+                )?;
+                Ok(HandlerAction::Forward(fwd))
             }
             // Batch delete needs the body to read the key list and authorize
             // each key individually.
@@ -1117,7 +1137,13 @@ where
                 // The body is buffered whole; bound it like other uploads. The
                 // key count is additionally capped when the body is parsed.
                 self.check_upload_size(original_headers)?;
-                Ok(HandlerAction::NeedsBody(Box::new(pending())))
+                Ok(HandlerAction::NeedsBody(Box::new(PendingRequest {
+                    operation: operation.clone(),
+                    bucket_config: bucket_config.clone(),
+                    original_headers: original_headers.clone(),
+                    request_id: request_id.to_string(),
+                    identity: ctx.identity.clone(),
+                })))
             }
             S3Operation::CopyObject {
                 src_bucket,
@@ -1212,17 +1238,15 @@ where
                         config.backend_type
                     )));
                 }
-                Ok(Some(
-                    self.build_streaming_forward(
-                        config,
-                        operation,
-                        sentinel,
-                        AWS_CHUNKED_FORWARD_HEADERS,
-                        original_headers,
-                        request_id,
-                    )
-                    .await?,
-                ))
+                Ok(Some(self.build_streaming_forward(
+                    config,
+                    operation,
+                    sentinel,
+                    is_aws_chunked_header,
+                    &[],
+                    original_headers,
+                    request_id,
+                )?))
             }
             Some((crate::aws_chunked::StreamingUpload::Signed, _)) => Err(
                 ProxyError::NotImplemented(SIGNED_AWS_CHUNKED_UNSUPPORTED.to_string()),
@@ -1243,28 +1267,26 @@ where
         }
     }
 
-    /// Build a header-signed streaming PUT, re-signing only the request seed
+    /// Build a header-signed streaming write, re-signing only the request seed
     /// with the backend credentials and letting the runtime stream the body
-    /// through untouched. Zero-copy, no buffering. Two callers:
+    /// through untouched. Zero-copy, no buffering.
     ///
-    /// - aws-chunked uploads (`payload_hash` = the client's `STREAMING-…`
-    ///   sentinel, `forward_header_names` = the de-chunk headers): can't be
-    ///   presigned (a presigned URL signs `UNSIGNED-PAYLOAD`, which S3 won't
-    ///   de-chunk), so S3 reconstructs the payload from the chunk framing.
-    /// - plain `UploadPart` (`payload_hash` = `UNSIGNED-PAYLOAD`,
-    ///   `forward_header_names` = the checksum headers): streams a raw part
-    ///   instead of materializing it; the signed checksum headers let S3 still
-    ///   validate part integrity.
+    /// `payload_hash` is what the client signed: a SHA-256 digest, which the
+    /// backend compares with the body it receives; a `STREAMING-…` sentinel for
+    /// an aws-chunked upload, which S3 needs in order to de-chunk it; or
+    /// `UNSIGNED-PAYLOAD`.
     ///
-    /// Only headers stable through the runtime's streaming fetch are signed.
-    /// `Content-Length` is forwarded but left *unsigned*: the transfer framing
-    /// is the runtime's to manage, so signing it risks a mismatch.
-    async fn build_streaming_forward(
+    /// Client headers matching `signs` are forwarded and signed. Those in
+    /// `unsigned` are forwarded only, and so is `Content-Length`: the transfer
+    /// framing is the runtime's to manage, so signing it risks a mismatch.
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_forward(
         &self,
         config: &BucketConfig,
         operation: &S3Operation,
         payload_hash: &str,
-        forward_header_names: &[&'static str],
+        signs: fn(&str) -> bool,
+        unsigned: &[&'static str],
         original_headers: &HeaderMap,
         request_id: &str,
     ) -> Result<ForwardRequest, ProxyError> {
@@ -1274,26 +1296,22 @@ where
             .map_err(|e| ProxyError::Internal(format!("invalid backend URL: {e}")))?;
 
         let mut headers = HeaderMap::new();
-        for name in forward_header_names {
-            if let Some(v) = original_headers.get(*name) {
-                headers.insert(*name, v.clone());
+        for (name, value) in original_headers {
+            if signs(name.as_str()) {
+                headers.insert(name.clone(), value.clone());
             }
         }
 
         // Re-sign the seed with the backend creds, reusing the client's exact
-        // streaming sentinel (`payload_hash`, the `-TRAILER` suffix matters) as
-        // the canonical-request payload hash.
-        sign_s3_request(
-            &Method::PUT,
-            url.as_str(),
-            &mut headers,
-            config,
-            payload_hash,
-        )?;
+        // `payload_hash` (a sentinel's `-TRAILER` suffix matters).
+        let method = operation.method();
+        sign_s3_request(&method, url.as_str(), &mut headers, config, payload_hash)?;
 
         // Forwarded unsigned (see the doc comment).
-        if let Some(cl) = original_headers.get(http::header::CONTENT_LENGTH) {
-            headers.insert(http::header::CONTENT_LENGTH, cl.clone());
+        for name in unsigned.iter().chain(&["content-length"]) {
+            if let Some(v) = original_headers.get(*name) {
+                headers.insert(*name, v.clone());
+            }
         }
         headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
@@ -1303,7 +1321,7 @@ where
             "streaming write via backend re-sign"
         );
         Ok(ForwardRequest {
-            method: Method::PUT,
+            method,
             url,
             headers,
             request_id: request_id.to_string(),
@@ -1424,78 +1442,6 @@ where
         };
 
         Ok(ProxyResult::xml(200, xml))
-    }
-
-    /// Execute a multipart operation via raw signed HTTP.
-    async fn execute_multipart(
-        &self,
-        pending: &PendingRequest,
-        body: Bytes,
-    ) -> Result<ProxyResult, ProxyError> {
-        let backend_url = build_backend_url(&pending.bucket_config, &pending.operation)?;
-
-        tracing::debug!(backend_url = %backend_url, "multipart via raw HTTP");
-
-        let mut headers = HeaderMap::new();
-
-        // Forward entity headers plus the client's flexible-checksum headers.
-        // Modern AWS SDKs/CLI enable CRC32 integrity checksums by default:
-        // CreateMultipartUpload declares the algorithm (`x-amz-checksum-algorithm`)
-        // and CompleteMultipartUpload echoes the per-part / full-object checksums
-        // (`x-amz-checksum-type`, `x-amz-checksum-crc32`, …). Dropping them leaves
-        // the MPU with no checksum context while the parts are stored *with*
-        // checksums, so S3 rejects the completion with `InvalidPart`. This raw
-        // path signs every header present (see `sign_s3_request`), so forwarding
-        // them here is safe — unlike the presigned PutObject path, where S3
-        // rejects unsigned `x-amz-*` headers.
-        //
-        // `if-match`/`if-none-match` complete the conditional-write story:
-        // CompleteMultipartUpload honors them too (S3 and MinIO return 412 on a
-        // mismatch), so a large object written via multipart gets the same
-        // compare-and-swap guarantee as a single-shot PutObject. They only
-        // matter on the completion request; `original_headers.get` is `None` on
-        // Create/UploadPart/Abort, so listing them here is a no-op there.
-        for (name, val) in pending.original_headers.iter() {
-            let n = name.as_str();
-            if matches!(
-                n,
-                "content-type" | "content-length" | "content-md5" | "if-match" | "if-none-match"
-            ) || n.starts_with("x-amz-checksum")
-                || n == "x-amz-sdk-checksum-algorithm"
-            {
-                headers.insert(name.clone(), val.clone());
-            }
-        }
-        headers.insert(http::header::USER_AGENT, self.user_agent.clone());
-
-        let payload_hash = if body.is_empty() {
-            UNSIGNED_PAYLOAD.to_string()
-        } else {
-            hash_payload(&body)
-        };
-
-        let method = pending.operation.method();
-
-        sign_s3_request(
-            &method,
-            &backend_url,
-            &mut headers,
-            &pending.bucket_config,
-            &payload_hash,
-        )?;
-
-        let raw_resp = self
-            .backend
-            .send_raw(method, backend_url, headers, body)
-            .await?;
-
-        tracing::debug!(status = raw_resp.status, "multipart backend response");
-
-        Ok(ProxyResult {
-            status: raw_resp.status,
-            headers: filter_response_headers(&raw_resp.headers),
-            body: ProxyResponseBody::from_bytes(raw_resp.body),
-        })
     }
 
     /// Execute a batch delete (`DeleteObjects`) via raw signed HTTP.
@@ -1797,6 +1743,15 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
     HostStyle::Path
 }
 
+/// The payload hash a client signed, for the backend to check the body against.
+/// `None` when it sent none or opted out with `UNSIGNED-PAYLOAD`.
+fn signed_payload_hash(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| *v != UNSIGNED_PAYLOAD)
+}
+
 /// Check a buffered body against the `x-amz-content-sha256` its request was
 /// signed with.
 ///
@@ -1806,13 +1761,9 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
 /// the client chose not to sign the body. `STREAMING-…` sentinels are refused:
 /// buffered operations don't decode chunked bodies or check their signatures.
 fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
-    match headers
-        .get("x-amz-content-sha256")
-        .and_then(|v| v.to_str().ok())
-    {
-        None | Some(UNSIGNED_PAYLOAD) => Ok(()),
-        Some(v) if v == hash_payload(body) => Ok(()),
-        Some(_) => Err(ProxyError::ContentSha256Mismatch),
+    match signed_payload_hash(headers) {
+        Some(hash) if hash != hash_payload(body) => Err(ProxyError::ContentSha256Mismatch),
+        _ => Ok(()),
     }
 }
 
@@ -1821,8 +1772,7 @@ fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
 ///
 /// The backend is sent a rebuilt body with its own digest, so it can't check
 /// these. For a request signed with `UNSIGNED-PAYLOAD` they are all that ties
-/// the key list to the signature. Not for multipart control requests: there
-/// `Content-MD5` is forwarded, and `x-amz-checksum-*` describes the object.
+/// the key list to the signature.
 ///
 /// CRC checksums aren't checked: anyone can make a body that matches one, so
 /// they don't stop a swapped body.

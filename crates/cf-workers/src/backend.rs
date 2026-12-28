@@ -29,7 +29,7 @@ use worker::Fetch;
 #[derive(Clone)]
 pub struct WorkerBackend;
 
-/// The byte length to wrap a streamed PUT body in, or `None` to forward the raw
+/// The byte length to wrap a streamed request body in, or `None` to forward the raw
 /// stream. Returns `None` for aws-chunked bodies (S3 sizes those from
 /// `x-amz-decoded-content-length`) and for bodies with no usable
 /// `Content-Length`.
@@ -88,7 +88,7 @@ impl ProxyBackend for WorkerBackend {
             init.set_cache(web_sys::RequestCache::NoStore);
         }
 
-        // For PUT: stream the body through without buffering it in WASM memory.
+        // For PUT and POST: stream the body through without buffering it in WASM memory.
         // A bare `ReadableStream` body makes the Workers runtime send the
         // subrequest with
         // `Transfer-Encoding: chunked` and *drop* `Content-Length` — which S3
@@ -98,7 +98,7 @@ impl ProxyBackend for WorkerBackend {
         // real `Content-Length`. aws-chunked bodies are sized by S3 from
         // `x-amz-decoded-content-length` and keep their chunk framing, so those
         // pass through raw.
-        if request.method == http::Method::PUT {
+        if matches!(request.method, http::Method::PUT | http::Method::POST) {
             if let Some(stream) = js_body.stream() {
                 match fixed_body_length(&request.headers) {
                     Some(len) => {

@@ -1,5 +1,6 @@
 //! Server backend using reqwest for raw HTTP and default object_store connector.
 
+use axum::body::HttpBody;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use http::HeaderMap;
@@ -63,8 +64,10 @@ impl ProxyBackend for ServerBackend {
             req_builder = req_builder.header(k, v);
         }
 
-        // Attach streaming body for PUT
-        if request.method == http::Method::PUT {
+        // Attach a streaming body for PUT and POST. An empty one is left off: a
+        // wrapped stream has no known length, so it would be sent chunked.
+        if matches!(request.method, http::Method::PUT | http::Method::POST) && !body.is_end_stream()
+        {
             let body_stream = BodyStream::new(body)
                 .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) });
             req_builder = req_builder.body(reqwest::Body::wrap_stream(body_stream));

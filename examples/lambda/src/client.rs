@@ -63,11 +63,11 @@ impl ProxyBackend for LambdaBackend {
             req_builder = req_builder.header(k, v);
         }
 
-        // Attach body for PUT requests
-        if request.method == http::Method::PUT {
+        // Attach body for PUT and POST requests
+        if matches!(request.method, http::Method::PUT | http::Method::POST) {
             let bytes = body_to_bytes(body)
                 .await
-                .map_err(|e| ProxyError::Internal(format!("failed to read PUT body: {e}")))?;
+                .map_err(|e| ProxyError::Internal(format!("failed to read request body: {e}")))?;
             req_builder = req_builder.body(bytes);
         }
 

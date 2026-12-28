@@ -48,7 +48,7 @@ pub trait ProxyBackend: Clone + MaybeSend + MaybeSync + 'static {
 
 ### `forward()`
 
-Executes a presigned `ForwardRequest` against the backend and returns a `ForwardResponse` whose `body` is your runtime's native streaming type (`Self::ResponseBody`). The gateway calls this internally for GET/HEAD/PUT/DELETE; you supply the HTTP transport and the two associated types (`Body` for the inbound request body, `ResponseBody` for the streamed response body):
+Executes a `ForwardRequest` (a presigned URL or a re-signed request) against the backend and returns a `ForwardResponse` whose `body` is your runtime's native streaming type (`Self::ResponseBody`). The gateway calls this internally for GET/HEAD/PUT/DELETE and for multipart requests, so send the body for both `PUT` and `POST`; you supply the HTTP transport and the two associated types (`Body` for the inbound request body, `ResponseBody` for the streamed response body):
 
 ```rust
 async fn forward(
@@ -107,7 +107,7 @@ fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyE
 
 ### `send_raw()`
 
-Executes a pre-signed HTTP request for multipart operations. Use your platform's HTTP client:
+Executes a pre-signed HTTP request for batch delete and server-side copy. Use your platform's HTTP client:
 
 ```rust
 async fn send_raw(
