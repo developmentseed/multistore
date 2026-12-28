@@ -64,9 +64,9 @@ pub fn build_backend_url(
 
     let mut key = String::new();
     if let Some(prefix) = &config.backend_prefix {
-        // An empty prefix adds no slash, matching the presigned path: `/key`
-        // and `key` are different objects.
-        let prefix = prefix.trim_end_matches('/');
+        // No leading slash, even for an empty prefix, matching the presigned
+        // path: `/key` and `key` are different objects.
+        let prefix = prefix.trim_matches('/');
         if !prefix.is_empty() {
             key.push_str(prefix);
             key.push('/');

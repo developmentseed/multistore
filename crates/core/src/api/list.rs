@@ -91,7 +91,7 @@ pub fn parse_list_query_params(raw_query: Option<&str>) -> ListQueryParams {
 pub(crate) fn build_list_prefix(config: &BucketConfig, client_prefix: &str) -> String {
     match &config.backend_prefix {
         Some(prefix) => {
-            let bp = prefix.trim_end_matches('/');
+            let bp = prefix.trim_matches('/');
             if bp.is_empty() {
                 client_prefix.to_string()
             } else {
@@ -146,7 +146,7 @@ fn collect_list_entries(
         .backend_prefix
         .as_deref()
         .unwrap_or("")
-        .trim_end_matches('/');
+        .trim_matches('/');
     let strip_prefix = if backend_prefix.is_empty() {
         String::new()
     } else {

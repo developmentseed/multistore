@@ -454,6 +454,36 @@ fn put_to_a_non_s3_backend_is_not_resigned() {
     }
 }
 
+/// Reads drop a leading slash from `backend_prefix`, so a write that kept it
+/// would store the object where no read finds it.
+#[test]
+fn signed_put_and_get_address_the_same_key_for_a_slashed_prefix() {
+    let hash = hash_payload(b"hello");
+    let headers = HeaderMap::new();
+    let op = S3Operation::PutObject {
+        bucket: "test-bucket".into(),
+        key: "a.txt".into(),
+    };
+    for prefix in ["", "/", "v2", "v2/", "/v2", "/v2/"] {
+        let mut config = test_bucket_config("test-bucket");
+        config.backend_prefix = Some(prefix.into());
+        let gw = gateway();
+        let get = run(gw.build_forward(Method::GET, &config, "a.txt", &headers, &[], "r")).unwrap();
+        let put = gw
+            .build_streaming_forward(
+                &config,
+                &op,
+                &hash,
+                is_plain_write_header,
+                &[],
+                &headers,
+                "r",
+            )
+            .unwrap();
+        assert_eq!(put.url.path(), get.url.path(), "prefix {prefix:?}");
+    }
+}
+
 /// Preconditions apply to the request that creates the object, not to parts:
 /// a backend may refuse them there.
 #[test]

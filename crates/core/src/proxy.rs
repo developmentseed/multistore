@@ -1930,7 +1930,7 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
     match &config.backend_prefix {
         Some(prefix) => {
-            let p = prefix.trim_end_matches('/');
+            let p = prefix.trim_matches('/');
             if p.is_empty() {
                 key.to_string()
             } else {
@@ -1945,7 +1945,7 @@ fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
 fn strip_backend_prefix(config: &BucketConfig, key: &str) -> String {
     match &config.backend_prefix {
         Some(prefix) => {
-            let p = prefix.trim_end_matches('/');
+            let p = prefix.trim_matches('/');
             if p.is_empty() {
                 return key.to_string();
             }
