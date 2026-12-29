@@ -79,6 +79,11 @@ pub fn build_backend_url(
             upload_id,
             part_number,
             ..
+        }
+        | S3Operation::UploadPartCopy {
+            upload_id,
+            part_number,
+            ..
         } => {
             let qs = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("partNumber", &part_number.to_string())

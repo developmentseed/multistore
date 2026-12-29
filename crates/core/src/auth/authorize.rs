@@ -279,6 +279,44 @@ mod tests {
         assert!(authorize(&id, &copy("anywhere.txt"), &bucket("b", false)).is_err());
     }
 
+    fn part_copy(dest_key: &str) -> S3Operation {
+        S3Operation::UploadPartCopy {
+            bucket: "b".into(),
+            key: dest_key.into(),
+            upload_id: "u".into(),
+            part_number: 1,
+            src_bucket: "b".into(),
+            src_key: "any/source.txt".into(),
+            src_version: None,
+        }
+    }
+
+    /// A part copy writes a part of the *destination* upload, so it needs the
+    /// `UploadPart` grant on the destination prefix, like a plain part upload.
+    #[test]
+    fn upload_part_copy_requires_upload_part_on_the_destination_prefix() {
+        let id = identity_with(AccessScope {
+            bucket: "b".into(),
+            prefixes: vec!["public/".into()],
+            actions: vec![Action::UploadPart],
+        });
+        assert!(authorize(&id, &part_copy("public/x.bin"), &bucket("b", false)).is_ok());
+        assert!(authorize(&id, &part_copy("private/x.bin"), &bucket("b", false)).is_err());
+
+        let read_only = identity_with(AccessScope {
+            bucket: "b".into(),
+            prefixes: vec![],
+            actions: vec![Action::GetObject],
+        });
+        assert!(authorize(&read_only, &part_copy("x.bin"), &bucket("b", false)).is_err());
+        assert!(authorize(
+            &ResolvedIdentity::Anonymous,
+            &part_copy("x.bin"),
+            &bucket("b", true)
+        )
+        .is_err());
+    }
+
     /// A copy writes, so an anonymous caller is denied even on a bucket that
     /// allows anonymous reads.
     #[test]

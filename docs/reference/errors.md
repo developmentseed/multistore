@@ -25,7 +25,7 @@ The proxy returns S3-compatible error responses in XML format:
 | RoleNotFound | 403 | `AccessDenied` | Requested role doesn't exist in config |
 | InvalidRequest | 400 | `InvalidRequest` | Malformed S3 request |
 | MalformedXml | 400 | `MalformedXML` | Request body XML is malformed, empty, or exceeds limits (e.g. a batch delete naming no objects or more than 1000 keys) |
-| NotImplemented | 501 | `NotImplemented` | Recognized but unsupported operation (e.g. cross-store `CopyObject`, `UploadPartCopy`, SSE-C or named-KMS-key writes) |
+| NotImplemented | 501 | `NotImplemented` | Recognized but unsupported operation (e.g. a cross-store `CopyObject` or `UploadPartCopy`, SSE-C or named-KMS-key writes) |
 | EntityTooLarge | 400 | `EntityTooLarge` | Upload `Content-Length` exceeds the configured maximum body size |
 | ContentSha256Mismatch | 400 | `XAmzContentSHA256Mismatch` | A batch-delete body doesn't match its `x-amz-content-sha256` header |
 | BadDigest | 400 | `BadDigest` | A batch-delete body doesn't match its `Content-MD5` or `x-amz-checksum-sha256` header |
