@@ -43,7 +43,8 @@ impl ProxyResponseBody {
 pub enum HandlerAction {
     /// A fully formed response (LIST results, errors, synthetic responses).
     Response(ProxyResult),
-    /// A presigned URL for the runtime to execute with its native HTTP client.
+    /// A presigned or re-signed request for the runtime to execute with its
+    /// native HTTP client.
     /// The runtime streams request/response bodies directly — no handler involvement.
     Forward(ForwardRequest),
     /// The handler needs the request body to continue (multipart operations).
@@ -52,7 +53,7 @@ pub enum HandlerAction {
     NeedsBody(Box<PendingRequest>),
 }
 
-/// A presigned URL request for the runtime to execute.
+/// A presigned or re-signed request for the runtime to execute.
 pub struct ForwardRequest {
     /// HTTP method for the backend request.
     pub method: Method,
@@ -82,6 +83,17 @@ impl ForwardRequest {
     /// serve public objects.
     pub fn should_bypass_cache(&self) -> bool {
         self.method == Method::HEAD || self.headers.contains_key(http::header::RANGE)
+    }
+
+    /// Whether the backend can report a failure inside a `200` response.
+    ///
+    /// S3 sends the status of a `CompleteMultipartUpload` before it finishes
+    /// the work, so a failure arrives as an `<Error>` body. Runtimes that fill
+    /// [`ForwardResponse::error_code`](crate::backend::ForwardResponse) should
+    /// read the body of these responses whatever their status. It is small, but
+    /// can take minutes to finish. Only multipart control requests are `POST`.
+    pub fn can_fail_in_200(&self) -> bool {
+        self.method == Method::POST
     }
 
     /// The `Accept-Encoding` the runtime should send the backend, if any.
@@ -115,6 +127,20 @@ pub struct ProxyResult {
     pub headers: HeaderMap,
     /// Response body (XML, JSON, or empty).
     pub body: ProxyResponseBody,
+    /// The error this response was built from, when the gateway answered a
+    /// [`ProxyError`](crate::error::ProxyError) with an S3 error response.
+    ///
+    /// Unless debug errors are on, the body carries only
+    /// [`safe_message`](crate::error::ProxyError::safe_message), so this is the
+    /// one place a runtime can still see which error it was: to log it, count
+    /// it, or tell an upstream failure from a proxy bug. Never send it to the
+    /// client.
+    ///
+    /// `None` for every other response, including some that report a failure:
+    /// a response a route handler or middleware builds itself (STS error
+    /// responses among them), and a multipart or `CopyObject` error status
+    /// passed through from the backend.
+    pub error: Option<crate::error::ProxyError>,
 }
 
 impl ProxyResult {
@@ -126,6 +152,7 @@ impl ProxyResult {
             status,
             headers,
             body: ProxyResponseBody::from_bytes(Bytes::from(body.into())),
+            error: None,
         }
     }
 
@@ -137,19 +164,19 @@ impl ProxyResult {
             status,
             headers,
             body: ProxyResponseBody::from_bytes(Bytes::from(body.into())),
+            error: None,
         }
     }
 }
 
 /// Opaque state for an operation that needs the request body before it can be
-/// completed (multipart operations and batch delete).
+/// completed (batch delete).
 pub struct PendingRequest {
     pub(crate) operation: crate::types::S3Operation,
     pub(crate) bucket_config: crate::types::BucketConfig,
     pub(crate) original_headers: HeaderMap,
     pub(crate) request_id: String,
-    /// The resolved caller identity, needed for per-key authorization of batch
-    /// operations (e.g. `DeleteObjects`). Unused by multipart operations.
+    /// The resolved caller identity, needed for per-key authorization.
     pub(crate) identity: crate::types::ResolvedIdentity,
 }
 

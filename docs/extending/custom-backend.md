@@ -48,7 +48,7 @@ pub trait ProxyBackend: Clone + MaybeSend + MaybeSync + 'static {
 
 ### `forward()`
 
-Executes a presigned `ForwardRequest` against the backend and returns a `ForwardResponse` whose `body` is your runtime's native streaming type (`Self::ResponseBody`). The gateway calls this internally for GET/HEAD/PUT/DELETE; you supply the HTTP transport and the two associated types (`Body` for the inbound request body, `ResponseBody` for the streamed response body):
+Executes a `ForwardRequest` (a presigned URL or a re-signed request) against the backend and returns a `ForwardResponse` whose `body` is your runtime's native streaming type (`Self::ResponseBody`). The gateway calls this internally for GET/HEAD/PUT/DELETE and for multipart requests, so send the body for both `PUT` and `POST`; you supply the HTTP transport and the two associated types (`Body` for the inbound request body, `ResponseBody` for the streamed response body):
 
 ```rust
 async fn forward(
@@ -73,6 +73,11 @@ async fn forward(
         headers,
         content_length,
         body: response.into_body(), // your runtime's streaming body type
+        // The core never reads `body`. To report S3 error codes to middleware,
+        // read a small prefix of an error body and pass it to `error_code_from_xml`.
+        // Do the same for a 200 when `request.can_fail_in_200()`: S3 can report
+        // a failed multipart completion that way.
+        error_code: None,
     })
 }
 ```
@@ -107,7 +112,7 @@ fn create_signer(&self, config: &BucketConfig) -> Result<Arc<dyn Signer>, ProxyE
 
 ### `send_raw()`
 
-Executes a pre-signed HTTP request for multipart operations. Use your platform's HTTP client:
+Executes a pre-signed HTTP request for batch delete and server-side copy. Use your platform's HTTP client:
 
 ```rust
 async fn send_raw(

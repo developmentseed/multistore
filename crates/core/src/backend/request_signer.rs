@@ -106,11 +106,9 @@ impl S3RequestSigner {
         let canonical_headers: String = signed_header_names
             .iter()
             .map(|k| {
-                let v = headers
-                    .get(*k)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .trim();
+                let v = headers.get(*k).and_then(|v| v.to_str().ok()).unwrap_or("");
+                // SigV4 trims values and collapses runs of spaces.
+                let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
                 format!("{}:{}\n", k, v)
             })
             .collect();
@@ -176,3 +174,35 @@ pub fn hash_payload(payload: &[u8]) -> String {
 
 /// The SigV4 sentinel for unsigned payloads (used with streaming uploads).
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SigV4 collapses runs of spaces in header values before signing, and the
+    /// backend does the same, so both spellings must get the same signature.
+    #[test]
+    fn repeated_spaces_in_a_header_value_are_collapsed_before_signing() {
+        let url = "https://s3.us-east-1.amazonaws.com/b/k".parse().unwrap();
+        let signer = S3RequestSigner::new("AK".into(), "SK".into(), "us-east-1".into(), None);
+        let sign = |content_type: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            signer
+                .sign_request(&http::Method::PUT, &url, &mut headers, UNSIGNED_PAYLOAD)
+                .unwrap();
+            headers
+        };
+        // Signatures only compare within the same second.
+        let (one, two) = loop {
+            let pair = (
+                sign("text/plain; charset=utf-8"),
+                sign(" text/plain;  charset=utf-8"),
+            );
+            if pair.0["x-amz-date"] == pair.1["x-amz-date"] {
+                break pair;
+            }
+        };
+        assert_eq!(one["authorization"], two["authorization"]);
+    }
+}

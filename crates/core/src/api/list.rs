@@ -87,25 +87,6 @@ pub fn parse_list_query_params(raw_query: Option<&str>) -> ListQueryParams {
     }
 }
 
-/// Build the full list prefix including backend_prefix.
-pub(crate) fn build_list_prefix(config: &BucketConfig, client_prefix: &str) -> String {
-    match &config.backend_prefix {
-        Some(prefix) => {
-            let bp = prefix.trim_end_matches('/');
-            if bp.is_empty() {
-                client_prefix.to_string()
-            } else {
-                let mut full_prefix = String::with_capacity(bp.len() + 1 + client_prefix.len());
-                full_prefix.push_str(bp);
-                full_prefix.push('/');
-                full_prefix.push_str(client_prefix);
-                full_prefix
-            }
-        }
-        None => client_prefix.to_string(),
-    }
-}
-
 /// Version-agnostic parts of an S3 list response, shared by the V1 and V2
 /// builders (which differ only in their pagination fields). Keys and prefixes
 /// are already rewritten and URL-encoded; `prefix_value` is the raw echoed
@@ -146,7 +127,7 @@ fn collect_list_entries(
         .backend_prefix
         .as_deref()
         .unwrap_or("")
-        .trim_end_matches('/');
+        .trim_matches('/');
     let strip_prefix = if backend_prefix.is_empty() {
         String::new()
     } else {

@@ -46,11 +46,17 @@ actions = ["get_object", "head_object"]
 
 Clients sign requests using standard AWS SigV4. Any S3-compatible client works without modification.
 
+Like S3, the proxy refuses a header-signed request, whether signed with a long-lived key or with temporary credentials, when:
+
+- `x-amz-date` is more than 15 minutes from the proxy's clock (`403 RequestTimeTooSkewed`)
+- it carries an `x-amz-*` header that isn't in `SignedHeaders` (`403 AccessDenied`). Two headers are exempt: `x-amz-cf-id`, which CloudFront adds, and `x-amz-content-sha256`, whose value the signature already covers. Any other intermediary that adds `x-amz-*` headers must strip them before the proxy.
+- `SignedHeaders` doesn't include `host` (`400 InvalidRequest`)
+
 ### Presigned URLs
 
 SigV4 material can also arrive in the **query string** instead of the `Authorization` header — i.e. a standard S3 [presigned URL](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html). The proxy verifies these the same way as header-signed requests: same credential lookup, same signature check, same authorization. This covers contexts that can't set an `Authorization` header, such as `<img>`/`<a>` tags and browser `fetch`.
 
-Both long-lived access keys and OIDC/STS temporary credentials (the `X-Amz-Security-Token` query param) can sign a presigned URL. The URL is valid from `X-Amz-Date` until `X-Amz-Expires` seconds later. Like S3, the proxy tolerates a signing time up to 15 minutes ahead of its own clock, caps `X-Amz-Expires` at 604800 (7 days), requires `host` among the signed headers, and rejects requests carrying any `x-amz-*` header the URL didn't sign. The `X-Amz-Signature` and `X-Amz-Security-Token` values are redacted from request logs.
+Both long-lived access keys and OIDC/STS temporary credentials (the `X-Amz-Security-Token` query param) can sign a presigned URL. The URL is valid from `X-Amz-Date` until `X-Amz-Expires` seconds later. Like S3, the proxy tolerates a signing time up to 15 minutes ahead of its own clock, caps `X-Amz-Expires` at 604800 (7 days), requires `host` among the signed headers, and rejects requests carrying any `x-amz-*` header the URL didn't sign. A request that carries both an `Authorization` header and presigned query parameters is refused with `400 InvalidRequest`. The `X-Amz-Signature` and `X-Amz-Security-Token` values are redacted from request logs.
 
 ## OIDC/STS Temporary Credentials
 

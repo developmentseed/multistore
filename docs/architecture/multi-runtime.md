@@ -52,8 +52,8 @@ This avoids `#[async_trait]`'s `Box<dyn Future + Send>` requirement, which won't
 
 The server runtime (`examples/server/`) uses Tokio and Hyper:
 
-- **Forward actions**: reqwest sends the presigned URL request. For GET, the response body is streamed via `bytes_stream()`. For PUT, the client's hyper `Incoming` body is streamed directly to reqwest.
-- **`ServerBackend`**: Creates `object_store` instances with the default HTTP connector (reqwest) and uses reqwest for `send_raw()` (multipart).
+- **Forward actions**: reqwest sends the presigned URL request. For GET, the response body is streamed via `bytes_stream()`. For PUT and POST, the client's hyper `Incoming` body is streamed directly to reqwest.
+- **`ServerBackend`**: Creates `object_store` instances with the default HTTP connector (reqwest) and uses reqwest for `send_raw()` (batch delete, copy).
 
 ## Cloudflare Workers Runtime
 

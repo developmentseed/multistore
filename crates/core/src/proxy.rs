@@ -17,12 +17,13 @@
 //!
 //! 1. **`resolve_request`** — parses the S3 operation, resolves identity,
 //!    authorizes via the bucket registry, and decides the action:
-//!    - GET/HEAD/PUT/DELETE → [`HandlerAction::Forward`] with a presigned URL
+//!    - GET/HEAD/PUT/DELETE and multipart → [`HandlerAction::Forward`] with a
+//!      presigned URL or a re-signed request
 //!    - LIST → [`HandlerAction::Response`] with XML body
-//!    - Multipart → [`HandlerAction::NeedsBody`] (body required)
+//!    - Batch delete → [`HandlerAction::NeedsBody`] (body required)
 //!    - Errors/synthetic → [`HandlerAction::Response`]
 //!
-//! 2. **`handle_with_body`** — completes multipart operations once the body arrives.
+//! 2. **`handle_with_body`** — completes a batch delete once the body arrives.
 //!
 //! ## Runtime integration
 //!
@@ -46,14 +47,14 @@
 //! three-variant [`HandlerAction`] directly.
 
 use crate::api::list::{
-    build_list_prefix, build_list_xml, build_list_xml_v1, parse_list_query_params, ListXmlParams,
-    ListXmlParamsV1,
+    build_list_xml, build_list_xml_v1, parse_list_query_params, ListXmlParams, ListXmlParamsV1,
 };
 use crate::api::list_rewrite::ListRewrite;
 use crate::api::request::{self, HostStyle};
 use crate::api::response::{BucketList, ErrorResponse, ListAllMyBucketsResult};
 use crate::auth;
 use crate::auth::TemporaryCredentialResolver;
+use crate::backend::activity::{error_code_from_xml, object_store_answered, BackendActivity};
 use crate::backend::multipart::{build_backend_url, sign_s3_request, S3_PATH_ENCODE_SET};
 use crate::backend::request_signer::{hash_payload, UNSIGNED_PAYLOAD};
 use crate::backend::ForwardResponse;
@@ -110,18 +111,38 @@ const AWS_CHUNKED_FORWARD_HEADERS: &[&str] = &[
     "if-none-match",
 ];
 
-/// Headers forwarded (and signed) when streaming a *plain* (non-aws-chunked)
-/// `UploadPart` with `UNSIGNED-PAYLOAD`. The checksum headers are signed so S3
-/// still validates part integrity even though the payload itself is unsigned.
-const PLAIN_PART_FORWARD_HEADERS: &[&str] = &[
+/// Whether a header is forwarded (and signed) on a re-signed write that isn't
+/// aws-chunked: `PutObject`, `UploadPart` and the multipart control requests.
+///
+/// AWS SDKs send CRC32 checksums by default. S3 only accepts those headers when
+/// they are signed, and a multipart upload whose parts have checksums but whose
+/// create or complete request doesn't fails with `InvalidPart`.
+fn is_plain_write_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type" | "content-md5" | "x-amz-sdk-checksum-algorithm"
+    ) || name.starts_with("x-amz-checksum-")
+}
+
+/// Conditional-write preconditions, forwarded with the request that creates the
+/// object so the backend can return 412.
+const PRECONDITION_HEADERS: &[&str] = &["if-match", "if-none-match"];
+
+/// Entity headers and preconditions `PutObject` forwards, presigned or
+/// re-signed. S3 applies them even when they are unsigned, and a runtime that
+/// rewrites an unsigned one can't break the signature. A re-signed request also
+/// signs those that match [`is_plain_write_header`].
+const PUT_FORWARD_HEADERS: &[&str] = &[
     "content-type",
+    "content-length",
     "content-md5",
-    "x-amz-sdk-checksum-algorithm",
-    "x-amz-checksum-crc32",
-    "x-amz-checksum-crc32c",
-    "x-amz-checksum-crc64nvme",
-    "x-amz-checksum-sha1",
-    "x-amz-checksum-sha256",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "cache-control",
+    "expires",
+    "if-match",
+    "if-none-match",
 ];
 
 // Re-export types that were historically defined here for backwards compatibility.
@@ -154,6 +175,8 @@ pub struct RequestMetadata {
     pub bucket: Option<String>,
     /// The IP address of the client, used for anonymous user identification.
     pub source_ip: Option<IpAddr>,
+    /// The backend calls the request made, for `CompletedRequest`.
+    pub(crate) activity: BackendActivity,
 }
 
 /// The core proxy gateway, generic over runtime primitives.
@@ -341,13 +364,13 @@ where
         Ok(())
     }
 
-    /// Whether this operation's body must be buffered before forwarding
-    /// (multipart control ops + batch delete, which parse the body to authorize
-    /// or re-sign it). Pure and synchronous — the classification comes straight
-    /// from the parsed S3 operation with no I/O — so `handle_request` can read
-    /// the body in the request's own I/O context ahead of any cross-request
-    /// await. PutObject and UploadPart stream zero-copy and are excluded; this
-    /// set must stay in sync with the `NeedsBody` arms of `dispatch_operation`.
+    /// Whether this operation's body must be buffered before forwarding (batch
+    /// delete, which parses the body to authorize each key). Pure and
+    /// synchronous — the classification comes straight from the parsed S3
+    /// operation with no I/O — so `handle_request` can read the body in the
+    /// request's own I/O context ahead of any cross-request await. Every other
+    /// write streams zero-copy and is excluded; this set must stay in sync with
+    /// the `NeedsBody` arms of `dispatch_operation`.
     fn op_needs_buffered_body(&self, req: &RequestInfo<'_>) -> bool {
         let host_style = determine_host_style(req.headers, self.virtual_host_domain.as_deref());
         matches!(
@@ -359,10 +382,7 @@ where
                 host_style,
                 req.copy_source,
             ),
-            Ok(S3Operation::CreateMultipartUpload { .. }
-                | S3Operation::CompleteMultipartUpload { .. }
-                | S3Operation::AbortMultipartUpload { .. }
-                | S3Operation::DeleteObjects { .. })
+            Ok(S3Operation::DeleteObjects { .. })
         )
     }
 
@@ -486,14 +506,14 @@ where
             };
         }
 
-        // Buffered-body operations (multipart control ops + batch delete) must
-        // have their body read in THIS request's I/O context, before
-        // resolution's cross-request awaits (bucket lookup, STS exchange). On
-        // Cloudflare Workers the wasm-bindgen futures queue is shared across
-        // concurrent requests, so a body read deferred past an await can resume
-        // under a different request's I/O context and fail with "Cannot perform
-        // I/O on behalf of a different request". PutObject/UploadPart stream
-        // zero-copy and are excluded by the classifier.
+        // Buffered-body operations (batch delete) must have their body read in
+        // THIS request's I/O context, before resolution's cross-request awaits
+        // (bucket lookup, STS exchange). On Cloudflare Workers the wasm-bindgen
+        // futures queue is shared across concurrent requests, so a body read
+        // deferred past an await can resume under a different request's I/O
+        // context and fail with "Cannot perform I/O on behalf of a different
+        // request". Other writes stream zero-copy and are excluded by the
+        // classifier.
         let mut body = Some(body);
         let mut prebuffered: Option<Bytes> = None;
         if self.op_needs_buffered_body(req) {
@@ -555,7 +575,11 @@ where
                         Some(dispatch_start),
                     );
                 };
-                match self.backend.forward(fwd, fwd_body).await {
+                let forwarded = metadata
+                    .activity
+                    .call(self.backend.forward(fwd, fwd_body), Result::is_ok)
+                    .await;
+                match forwarded {
                     Ok(mut resp) => {
                         resp.headers = filter_response_headers(&resp.headers);
                         let s = resp.status;
@@ -590,7 +614,9 @@ where
                 // re-read late (which would re-expose the cross-request hazard).
                 match prebuffered.take() {
                     Some(bytes) => {
-                        let result = self.handle_with_body(*pending, bytes).await;
+                        let result = self
+                            .complete_with_body(*pending, bytes, &metadata.activity)
+                            .await;
                         let s = result.status;
                         let rb = response_body_bytes(&result.body);
                         (
@@ -625,7 +651,28 @@ where
             }
         };
 
+        // S3 can answer a copy with a 200 whose body is an `<Error>`. Other 200s
+        // are not searched: a DeleteResult has a `<Code>` for each failed key.
+        // Multipart completions are forwarded, so the runtime reads theirs.
+        let can_fail_in_200 = matches!(metadata.operation, Some(S3Operation::CopyObject { .. }));
+
         // Fire after_dispatch on all middleware
+        let (response_headers, error_code) = match &response {
+            GatewayResponse::Forward(r) => (&r.headers, r.error_code.clone()),
+            // Every error the gateway builds, and every backend error it
+            // buffers, is already here as XML.
+            GatewayResponse::Response(r) => (
+                &r.headers,
+                match &r.body {
+                    ProxyResponseBody::Bytes(b) if status >= 400 || can_fail_in_200 => {
+                        error_code_from_xml(b)
+                    }
+                    _ => None,
+                },
+            ),
+        };
+        let deleted_keys = metadata.activity.deleted_keys();
+        let backend_time = metadata.activity.elapsed();
         let completed = CompletedRequest {
             request_id: &metadata.request_id,
             identity: metadata.identity.as_ref(),
@@ -635,6 +682,11 @@ where
             response_bytes: resp_bytes,
             request_bytes,
             was_forwarded,
+            reached_backend: backend_time.is_some(),
+            backend_time,
+            response_headers,
+            error_code: error_code.as_deref(),
+            deleted_keys: &deleted_keys,
             source_ip: metadata.source_ip,
         };
         for m in &self.middleware {
@@ -789,6 +841,12 @@ where
             }
         }
 
+        // `dispatch_operation` finds the activity in the extensions, which the
+        // context carries through the middleware chain.
+        let activity = BackendActivity::default();
+        let mut extensions = http::Extensions::new();
+        extensions.insert(activity.clone());
+
         // Build middleware context
         let ctx = DispatchContext {
             identity: &identity,
@@ -799,7 +857,7 @@ where
             request_id: &request_id,
             list_rewrite: resolved.as_ref().and_then(|r| r.list_rewrite.as_ref()),
             display_name: resolved.as_ref().and_then(|r| r.display_name.as_deref()),
-            extensions: http::Extensions::new(),
+            extensions,
         };
 
         let next = Next::new(&self.middleware, self);
@@ -809,6 +867,7 @@ where
             operation: Some(operation.clone()),
             bucket: operation.bucket().map(str::to_string),
             source_ip: req.source_ip,
+            activity,
         };
 
         match next.run(ctx).await {
@@ -831,13 +890,18 @@ where
                     HandlerAction::NeedsBody(_) => {
                         tracing::debug!(
                             request_id = %request_id,
-                            "request needs body (multipart)"
+                            "request needs body (batch delete)"
                         );
                     }
                 }
                 (action, metadata)
             }
-            Err(err) => self.error_result(err, req.path, &request_id, req.source_ip),
+            // Keep the metadata: a list or copy can fail after the backend
+            // answered, and `after_dispatch` must still see what it was.
+            Err(err) => {
+                let (action, _) = self.error_result(err, req.path, &request_id, req.source_ip);
+                (action, metadata)
+            }
         }
     }
 
@@ -862,6 +926,7 @@ where
             operation: None,
             bucket: None,
             source_ip,
+            activity: BackendActivity::default(),
         };
         (
             HandlerAction::Response(error_response(&err, path, request_id, self.debug_errors)),
@@ -872,13 +937,27 @@ where
     /// Phase 2: Complete a body-bearing operation with the materialized body.
     ///
     /// Called by the runtime after materializing the body for a `NeedsBody`
-    /// action — multipart operations and batch delete. Middleware is not re-run
+    /// action (batch delete). Middleware is not re-run
     /// here — it already executed during phase 1 when the `NeedsBody` action was
     /// produced.
+    ///
+    /// Refuses a body that doesn't match the request's `x-amz-content-sha256`.
     pub async fn handle_with_body(&self, pending: PendingRequest, body: Bytes) -> ProxyResult {
-        let result = match &pending.operation {
-            S3Operation::DeleteObjects { .. } => self.execute_delete_objects(&pending, body).await,
-            _ => self.execute_multipart(&pending, body).await,
+        self.complete_with_body(pending, body, &BackendActivity::default())
+            .await
+    }
+
+    /// [`handle_with_body`](Self::handle_with_body), noting its backend calls
+    /// on `activity`.
+    async fn complete_with_body(
+        &self,
+        pending: PendingRequest,
+        body: Bytes,
+        activity: &BackendActivity,
+    ) -> ProxyResult {
+        let result = match check_body_hash(&pending.original_headers, &body) {
+            Ok(()) => self.execute_delete_objects(&pending, body, activity).await,
+            Err(err) => Err(err),
         };
         match result {
             Ok(result) => {
@@ -915,6 +994,11 @@ where
         let list_rewrite = ctx.list_rewrite;
         let request_id = ctx.request_id;
         let operation = ctx.operation;
+        let activity = ctx
+            .extensions
+            .get::<BackendActivity>()
+            .cloned()
+            .unwrap_or_default();
 
         // ListBuckets has no bucket config — handle it first.
         if matches!(operation, S3Operation::ListBuckets) {
@@ -934,16 +1018,6 @@ where
             .bucket_config
             .as_deref()
             .expect("bucket_config must be set for bucket-targeted operations");
-
-        // The deferred-body operations (UploadPart/multipart/batch-delete) all
-        // build the same pending request from the current context.
-        let pending = || PendingRequest {
-            operation: operation.clone(),
-            bucket_config: bucket_config.clone(),
-            original_headers: original_headers.clone(),
-            request_id: request_id.to_string(),
-            identity: ctx.identity.clone(),
-        };
 
         match operation {
             S3Operation::GetObject { key, .. } => {
@@ -991,10 +1065,28 @@ where
                 // An `aws-chunked` body can't be presigned (S3 only de-chunks a
                 // streaming-signed request, so a presigned PUT would store the
                 // raw chunk envelope) — stream-re-sign or reject it.
-                if let Some(fwd) = self
-                    .try_streaming_forward(bucket_config, operation, original_headers, request_id)
-                    .await?
+                if let Some(fwd) = self.try_streaming_forward(
+                    bucket_config,
+                    operation,
+                    original_headers,
+                    request_id,
+                )? {
+                    return Ok(HandlerAction::Forward(fwd));
+                }
+                // A presigned URL can't carry the client's payload hash, so
+                // re-sign when there is one for the backend to check.
+                if let Some(hash) =
+                    signed_payload_hash(original_headers).filter(|_| bucket_config.is_s3_backend())
                 {
+                    let fwd = self.build_streaming_forward(
+                        bucket_config,
+                        operation,
+                        hash,
+                        is_plain_write_header,
+                        PUT_FORWARD_HEADERS,
+                        original_headers,
+                        request_id,
+                    )?;
                     return Ok(HandlerAction::Forward(fwd));
                 }
                 let fwd = self
@@ -1017,18 +1109,7 @@ where
                         // `x-amz-*` headers on presigned requests, so they need
                         // the header-signing path. See
                         // .plans/2026-06-23-data-edit-operations-design.md.
-                        &[
-                            "content-type",
-                            "content-length",
-                            "content-md5",
-                            "content-disposition",
-                            "content-encoding",
-                            "content-language",
-                            "cache-control",
-                            "expires",
-                            "if-match",
-                            "if-none-match",
-                        ],
+                        PUT_FORWARD_HEADERS,
                         request_id,
                     )
                     .await?;
@@ -1056,46 +1137,52 @@ where
                         raw_query.as_deref(),
                         list_rewrite,
                         ctx.display_name,
+                        &activity,
                     )
                     .await?;
                 Ok(HandlerAction::Response(result))
             }
-            // UploadPart carries the part body. aws-chunked parts re-sign and
-            // stream; a plain part streams too, via UNSIGNED-PAYLOAD header
-            // signing — never buffered. Buffering a part would materialize it
-            // into memory and, on Workers, defer the body read past the
-            // resolution awaits into another request's I/O context.
-            S3Operation::UploadPart { .. } => {
-                Self::require_s3_backend(bucket_config)?;
-                self.check_upload_size(original_headers)?;
-                if let Some(fwd) = self
-                    .try_streaming_forward(bucket_config, operation, original_headers, request_id)
-                    .await?
-                {
-                    return Ok(HandlerAction::Forward(fwd));
-                }
-                // Plain (non-aws-chunked) part: stream it with UNSIGNED-PAYLOAD,
-                // forwarding+signing the checksum headers so S3 still validates
-                // part integrity. Mirrors PutObject's streaming write.
-                let fwd = self
-                    .build_streaming_forward(
-                        bucket_config,
-                        operation,
-                        UNSIGNED_PAYLOAD,
-                        PLAIN_PART_FORWARD_HEADERS,
-                        original_headers,
-                        request_id,
-                    )
-                    .await?;
-                Ok(HandlerAction::Forward(fwd))
-            }
-            // Multipart control operations carry only a small (XML or empty)
-            // body, which is buffered and re-signed.
-            S3Operation::CreateMultipartUpload { .. }
+            // Multipart requests re-sign and stream, never buffered. Buffering
+            // a part would materialize it into memory and, on Workers, defer
+            // the body read past the resolution awaits into another request's
+            // I/O context.
+            S3Operation::UploadPart { .. }
+            | S3Operation::CreateMultipartUpload { .. }
             | S3Operation::CompleteMultipartUpload { .. }
             | S3Operation::AbortMultipartUpload { .. } => {
                 Self::require_s3_backend(bucket_config)?;
-                Ok(HandlerAction::NeedsBody(Box::new(pending())))
+                if matches!(operation, S3Operation::UploadPart { .. }) {
+                    self.check_upload_size(original_headers)?;
+                    if let Some(fwd) = self.try_streaming_forward(
+                        bucket_config,
+                        operation,
+                        original_headers,
+                        request_id,
+                    )? {
+                        return Ok(HandlerAction::Forward(fwd));
+                    }
+                } else if crate::aws_chunked::streaming_upload(original_headers).is_some() {
+                    // A sentinel isn't a hash the backend can check a control
+                    // request's body against, and only uploads are de-chunked.
+                    return Err(ProxyError::InvalidRequest(
+                        "aws-chunked bodies are not supported on multipart control requests"
+                            .to_string(),
+                    ));
+                }
+                let unsigned = match operation {
+                    S3Operation::CompleteMultipartUpload { .. } => PRECONDITION_HEADERS,
+                    _ => &[],
+                };
+                let fwd = self.build_streaming_forward(
+                    bucket_config,
+                    operation,
+                    signed_payload_hash(original_headers).unwrap_or(UNSIGNED_PAYLOAD),
+                    is_plain_write_header,
+                    unsigned,
+                    original_headers,
+                    request_id,
+                )?;
+                Ok(HandlerAction::Forward(fwd))
             }
             // Batch delete needs the body to read the key list and authorize
             // each key individually.
@@ -1109,7 +1196,13 @@ where
                 // The body is buffered whole; bound it like other uploads. The
                 // key count is additionally capped when the body is parsed.
                 self.check_upload_size(original_headers)?;
-                Ok(HandlerAction::NeedsBody(Box::new(pending())))
+                Ok(HandlerAction::NeedsBody(Box::new(PendingRequest {
+                    operation: operation.clone(),
+                    bucket_config: bucket_config.clone(),
+                    original_headers: original_headers.clone(),
+                    request_id: request_id.to_string(),
+                    identity: ctx.identity.clone(),
+                })))
             }
             S3Operation::CopyObject {
                 src_bucket,
@@ -1146,6 +1239,7 @@ where
                         src_key,
                         src_version.as_deref(),
                         original_headers,
+                        &activity,
                     )
                     .await?;
                 Ok(HandlerAction::Response(result))
@@ -1191,7 +1285,7 @@ where
     /// `aws-chunked`: stream an unsigned-payload upload through after re-signing
     /// the seed (returns the `Forward`), reject a signed-chunk one, or return
     /// `None` for a plain body so the caller takes its own path.
-    async fn try_streaming_forward(
+    fn try_streaming_forward(
         &self,
         config: &BucketConfig,
         operation: &S3Operation,
@@ -1211,17 +1305,15 @@ where
                         config.backend_type
                     )));
                 }
-                Ok(Some(
-                    self.build_streaming_forward(
-                        config,
-                        operation,
-                        sentinel,
-                        AWS_CHUNKED_FORWARD_HEADERS,
-                        original_headers,
-                        request_id,
-                    )
-                    .await?,
-                ))
+                Ok(Some(self.build_streaming_forward(
+                    config,
+                    operation,
+                    sentinel,
+                    |name| AWS_CHUNKED_FORWARD_HEADERS.contains(&name),
+                    &[],
+                    original_headers,
+                    request_id,
+                )?))
             }
             Some((crate::aws_chunked::StreamingUpload::Signed, _)) => Err(
                 ProxyError::NotImplemented(SIGNED_AWS_CHUNKED_UNSUPPORTED.to_string()),
@@ -1242,28 +1334,27 @@ where
         }
     }
 
-    /// Build a header-signed streaming PUT, re-signing only the request seed
+    /// Build a header-signed streaming write, re-signing only the request seed
     /// with the backend credentials and letting the runtime stream the body
-    /// through untouched. Zero-copy, no buffering. Two callers:
+    /// through untouched. Zero-copy, no buffering.
     ///
-    /// - aws-chunked uploads (`payload_hash` = the client's `STREAMING-…`
-    ///   sentinel, `forward_header_names` = the de-chunk headers): can't be
-    ///   presigned (a presigned URL signs `UNSIGNED-PAYLOAD`, which S3 won't
-    ///   de-chunk), so S3 reconstructs the payload from the chunk framing.
-    /// - plain `UploadPart` (`payload_hash` = `UNSIGNED-PAYLOAD`,
-    ///   `forward_header_names` = the checksum headers): streams a raw part
-    ///   instead of materializing it; the signed checksum headers let S3 still
-    ///   validate part integrity.
+    /// `payload_hash` is what the client signed: a SHA-256 digest, which the
+    /// backend compares with the body it receives; a `STREAMING-…` sentinel for
+    /// an aws-chunked upload, which S3 needs in order to de-chunk it; or
+    /// `UNSIGNED-PAYLOAD`.
     ///
-    /// Only headers stable through the runtime's streaming fetch are signed.
-    /// `Content-Length` is forwarded but left *unsigned*: the transfer framing
-    /// is the runtime's to manage, so signing it risks a mismatch.
-    async fn build_streaming_forward(
+    /// Client headers matching `signs` are forwarded and signed. Others in
+    /// `unsigned` are forwarded only, and so is `Content-Length`: the transfer
+    /// framing is the runtime's to manage, so signing it risks a mismatch. A
+    /// `DELETE` is sent without a body, so its `Content-Length` is dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_forward(
         &self,
         config: &BucketConfig,
         operation: &S3Operation,
         payload_hash: &str,
-        forward_header_names: &[&'static str],
+        signs: fn(&str) -> bool,
+        unsigned: &[&'static str],
         original_headers: &HeaderMap,
         request_id: &str,
     ) -> Result<ForwardRequest, ProxyError> {
@@ -1273,26 +1364,27 @@ where
             .map_err(|e| ProxyError::Internal(format!("invalid backend URL: {e}")))?;
 
         let mut headers = HeaderMap::new();
-        for name in forward_header_names {
-            if let Some(v) = original_headers.get(*name) {
-                headers.insert(*name, v.clone());
+        for (name, value) in original_headers {
+            if signs(name.as_str()) {
+                headers.insert(name.clone(), value.clone());
             }
         }
 
         // Re-sign the seed with the backend creds, reusing the client's exact
-        // streaming sentinel (`payload_hash`, the `-TRAILER` suffix matters) as
-        // the canonical-request payload hash.
-        sign_s3_request(
-            &Method::PUT,
-            url.as_str(),
-            &mut headers,
-            config,
-            payload_hash,
-        )?;
+        // `payload_hash` (a sentinel's `-TRAILER` suffix matters).
+        let method = operation.method();
+        sign_s3_request(&method, url.as_str(), &mut headers, config, payload_hash)?;
 
         // Forwarded unsigned (see the doc comment).
-        if let Some(cl) = original_headers.get(http::header::CONTENT_LENGTH) {
-            headers.insert(http::header::CONTENT_LENGTH, cl.clone());
+        for name in unsigned.iter().chain(&["content-length"]) {
+            if let Some(v) = original_headers.get(*name) {
+                headers.entry(*name).or_insert_with(|| v.clone());
+            }
+        }
+        // Runtimes send no body with a DELETE. Declaring a length anyway makes
+        // the backend read the next request on the connection as that body.
+        if method == Method::DELETE {
+            headers.remove(http::header::CONTENT_LENGTH);
         }
         headers.insert(http::header::USER_AGENT, self.user_agent.clone());
 
@@ -1302,7 +1394,7 @@ where
             "streaming write via backend re-sign"
         );
         Ok(ForwardRequest {
-            method: Method::PUT,
+            method,
             url,
             headers,
             request_id: request_id.to_string(),
@@ -1319,6 +1411,7 @@ where
         raw_query: Option<&str>,
         list_rewrite: Option<&ListRewrite>,
         display_name: Option<&str>,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         let store = self.backend.create_paginated_store(config)?;
 
@@ -1328,19 +1421,19 @@ where
         let delimiter = &list_params.delimiter;
 
         // Build the full prefix including backend_prefix
-        let full_prefix = build_list_prefix(config, client_prefix);
+        let full_prefix = apply_backend_prefix(config, client_prefix);
 
         // Map start-after (V2) or marker (V1) to raw key space by prepending backend_prefix
         let offset = if list_params.is_v2 {
             list_params
                 .start_after
                 .as_ref()
-                .map(|sa| build_list_prefix(config, sa))
+                .map(|sa| apply_backend_prefix(config, sa))
         } else {
             list_params
                 .marker
                 .as_ref()
-                .map(|m| build_list_prefix(config, m))
+                .map(|m| apply_backend_prefix(config, m))
         };
 
         tracing::debug!(
@@ -1369,7 +1462,9 @@ where
             ..Default::default()
         };
 
-        let paginated = store.list_paginated(prefix, opts).await?;
+        let paginated = activity
+            .call(store.list_paginated(prefix, opts), object_store_answered)
+            .await?;
 
         // Build S3 XML response from paginated result
         let bucket_name = display_name.unwrap_or(&config.name);
@@ -1425,78 +1520,6 @@ where
         Ok(ProxyResult::xml(200, xml))
     }
 
-    /// Execute a multipart operation via raw signed HTTP.
-    async fn execute_multipart(
-        &self,
-        pending: &PendingRequest,
-        body: Bytes,
-    ) -> Result<ProxyResult, ProxyError> {
-        let backend_url = build_backend_url(&pending.bucket_config, &pending.operation)?;
-
-        tracing::debug!(backend_url = %backend_url, "multipart via raw HTTP");
-
-        let mut headers = HeaderMap::new();
-
-        // Forward entity headers plus the client's flexible-checksum headers.
-        // Modern AWS SDKs/CLI enable CRC32 integrity checksums by default:
-        // CreateMultipartUpload declares the algorithm (`x-amz-checksum-algorithm`)
-        // and CompleteMultipartUpload echoes the per-part / full-object checksums
-        // (`x-amz-checksum-type`, `x-amz-checksum-crc32`, …). Dropping them leaves
-        // the MPU with no checksum context while the parts are stored *with*
-        // checksums, so S3 rejects the completion with `InvalidPart`. This raw
-        // path signs every header present (see `sign_s3_request`), so forwarding
-        // them here is safe — unlike the presigned PutObject path, where S3
-        // rejects unsigned `x-amz-*` headers.
-        //
-        // `if-match`/`if-none-match` complete the conditional-write story:
-        // CompleteMultipartUpload honors them too (S3 and MinIO return 412 on a
-        // mismatch), so a large object written via multipart gets the same
-        // compare-and-swap guarantee as a single-shot PutObject. They only
-        // matter on the completion request; `original_headers.get` is `None` on
-        // Create/UploadPart/Abort, so listing them here is a no-op there.
-        for (name, val) in pending.original_headers.iter() {
-            let n = name.as_str();
-            if matches!(
-                n,
-                "content-type" | "content-length" | "content-md5" | "if-match" | "if-none-match"
-            ) || n.starts_with("x-amz-checksum")
-                || n == "x-amz-sdk-checksum-algorithm"
-            {
-                headers.insert(name.clone(), val.clone());
-            }
-        }
-        headers.insert(http::header::USER_AGENT, self.user_agent.clone());
-
-        let payload_hash = if body.is_empty() {
-            UNSIGNED_PAYLOAD.to_string()
-        } else {
-            hash_payload(&body)
-        };
-
-        let method = pending.operation.method();
-
-        sign_s3_request(
-            &method,
-            &backend_url,
-            &mut headers,
-            &pending.bucket_config,
-            &payload_hash,
-        )?;
-
-        let raw_resp = self
-            .backend
-            .send_raw(method, backend_url, headers, body)
-            .await?;
-
-        tracing::debug!(status = raw_resp.status, "multipart backend response");
-
-        Ok(ProxyResult {
-            status: raw_resp.status,
-            headers: filter_response_headers(&raw_resp.headers),
-            body: ProxyResponseBody::from_bytes(raw_resp.body),
-        })
-    }
-
     /// Execute a batch delete (`DeleteObjects`) via raw signed HTTP.
     ///
     /// Each key in the request body is authorized individually against the
@@ -1509,8 +1532,11 @@ where
         &self,
         pending: &PendingRequest,
         body: Bytes,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         use crate::api::delete;
+
+        check_body_digests(&pending.original_headers, &body)?;
 
         let config = &pending.bucket_config;
         let bucket = pending.operation.bucket().unwrap_or_default();
@@ -1520,6 +1546,7 @@ where
 
         // Partition keys by per-key authorization.
         let mut allowed_backend: Vec<String> = Vec::new();
+        let mut allowed_client: Vec<String> = Vec::new();
         let mut errors: Vec<delete::DeleteError> = Vec::new();
         for key in request.keys() {
             if self
@@ -1528,6 +1555,7 @@ where
                 .await
             {
                 allowed_backend.push(apply_backend_prefix(config, key));
+                allowed_client.push(key.to_string());
             } else {
                 errors.push(delete::DeleteError {
                     key: key.to_string(),
@@ -1563,9 +1591,13 @@ where
                 &payload_hash,
             )?;
 
-            let raw_resp = self
-                .backend
-                .send_raw(Method::POST, backend_url, headers, backend_body)
+            activity.deleting(allowed_client);
+            let raw_resp = activity
+                .call(
+                    self.backend
+                        .send_raw(Method::POST, backend_url, headers, backend_body),
+                    Result::is_ok,
+                )
                 .await?;
 
             tracing::debug!(status = raw_resp.status, "batch delete backend response");
@@ -1619,6 +1651,7 @@ where
     /// straight through: it carries only an ETag + LastModified, neither of
     /// which needs rewriting, and S3 SDKs already detect an `<Error>` body on a
     /// `200` for both operations.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_copy(
         &self,
         dest_config: &BucketConfig,
@@ -1627,6 +1660,7 @@ where
         src_key: &str,
         src_version: Option<&str>,
         original_headers: &HeaderMap,
+        activity: &BackendActivity,
     ) -> Result<ProxyResult, ProxyError> {
         // ponytail: cross-store copy rejected, not streamed. A native S3 copy
         // needs one endpoint that can read the source and write the
@@ -1676,9 +1710,12 @@ where
             &payload_hash,
         )?;
 
-        let raw_resp = self
-            .backend
-            .send_raw(Method::PUT, backend_url, headers, Bytes::new())
+        let raw_resp = activity
+            .call(
+                self.backend
+                    .send_raw(Method::PUT, backend_url, headers, Bytes::new()),
+                Result::is_ok,
+            )
             .await?;
 
         tracing::debug!(status = raw_resp.status, "copy backend response");
@@ -1687,6 +1724,7 @@ where
             status: raw_resp.status,
             headers: filter_response_headers(&raw_resp.headers),
             body: ProxyResponseBody::from_bytes(raw_resp.body),
+            error: None,
         })
     }
 }
@@ -1829,9 +1867,58 @@ fn determine_host_style(headers: &HeaderMap, virtual_host_domain: Option<&str>) 
     HostStyle::Path
 }
 
+/// The payload hash a client signed, for the backend to check the body against.
+/// `None` when it sent none or opted out with `UNSIGNED-PAYLOAD`.
+fn signed_payload_hash(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| *v != UNSIGNED_PAYLOAD)
+}
+
+/// Check a buffered body against the `x-amz-content-sha256` its request was
+/// signed with.
+///
+/// The signature covers that header's value, not the body. Without this check a
+/// captured request verifies with any body, so a signed batch delete could be
+/// replayed to delete other keys. A missing header or `UNSIGNED-PAYLOAD` means
+/// the client chose not to sign the body. `STREAMING-…` sentinels are refused:
+/// buffered operations don't decode chunked bodies or check their signatures.
+fn check_body_hash(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
+    match signed_payload_hash(headers) {
+        Some(hash) if hash != hash_payload(body) => Err(ProxyError::ContentSha256Mismatch),
+        _ => Ok(()),
+    }
+}
+
+/// Check a batch-delete body against its `Content-MD5` and
+/// `x-amz-checksum-sha256` headers, when present.
+///
+/// The backend is sent a rebuilt body with its own digest, so it can't check
+/// these. For a request signed with `UNSIGNED-PAYLOAD` they are all that ties
+/// the key list to the signature.
+///
+/// CRC checksums aren't checked: anyone can make a body that matches one, so
+/// they don't stop a swapped body.
+fn check_body_digests(headers: &HeaderMap, body: &[u8]) -> Result<(), ProxyError> {
+    let matches = |name: &str, digest: fn(&[u8]) -> String| {
+        headers
+            .get(name)
+            .is_none_or(|v| v.as_bytes() == digest(body).as_bytes())
+    };
+    if matches("content-md5", content_md5) && matches("x-amz-checksum-sha256", checksum_sha256) {
+        Ok(())
+    } else {
+        Err(ProxyError::BadDigest)
+    }
+}
+
 fn error_response(err: &ProxyError, resource: &str, request_id: &str, debug: bool) -> ProxyResult {
     let xml = ErrorResponse::from_proxy_error(err, resource, request_id, debug).to_xml();
-    ProxyResult::xml(err.status_code(), xml)
+    ProxyResult {
+        error: Some(err.clone()),
+        ..ProxyResult::xml(err.status_code(), xml)
+    }
 }
 
 /// Build an object_store Path from a bucket config and client-visible key.
@@ -1866,12 +1953,13 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-/// Map a client-visible key into the backend key space by prepending
-/// `backend_prefix`.
-fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
+/// Map a client-visible key (or list prefix) into the backend key space by
+/// prepending `backend_prefix`. Slashes around it are dropped, as `object_store`
+/// does when it presigns: `/key` and `key` are different objects.
+pub(crate) fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
     match &config.backend_prefix {
         Some(prefix) => {
-            let p = prefix.trim_end_matches('/');
+            let p = prefix.trim_matches('/');
             if p.is_empty() {
                 key.to_string()
             } else {
@@ -1886,7 +1974,7 @@ fn apply_backend_prefix(config: &BucketConfig, key: &str) -> String {
 fn strip_backend_prefix(config: &BucketConfig, key: &str) -> String {
     match &config.backend_prefix {
         Some(prefix) => {
-            let p = prefix.trim_end_matches('/');
+            let p = prefix.trim_matches('/');
             if p.is_empty() {
                 return key.to_string();
             }
@@ -1905,6 +1993,13 @@ fn content_md5(body: &[u8]) -> String {
     use base64::Engine;
     use md5::{Digest, Md5};
     base64::engine::general_purpose::STANDARD.encode(Md5::digest(body))
+}
+
+/// Compute the base64-encoded SHA-256 of `body`, as in `x-amz-checksum-sha256`.
+fn checksum_sha256(body: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body))
 }
 
 #[cfg(test)]

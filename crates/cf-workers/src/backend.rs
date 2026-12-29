@@ -9,9 +9,12 @@ use crate::fetch_connector::FetchConnector;
 use crate::headers::WsHeaders;
 use crate::response::headermap_from_js;
 use bytes::Bytes;
+use futures::{future, StreamExt};
 use http::HeaderMap;
 use multistore::backend::ForwardResponse;
-use multistore::backend::{build_signer, create_builder, ProxyBackend, RawResponse, StoreBuilder};
+use multistore::backend::{
+    build_signer, create_builder, error_code_from_xml, ProxyBackend, RawResponse, StoreBuilder,
+};
 use multistore::error::ProxyError;
 use multistore::route_handler::ForwardRequest;
 use multistore::types::BucketConfig;
@@ -19,17 +22,19 @@ use multistore::types::BucketConfig;
 use object_store::list::PaginatedListStore;
 use object_store::signer::Signer;
 use object_store::RetryConfig;
+use std::pin::pin;
 use std::sync::Arc;
-use worker::Fetch;
+use std::time::Duration;
+use worker::{Delay, Fetch};
 
 /// Backend for the Cloudflare Workers runtime.
 ///
 /// Uses `FetchConnector` for `object_store` HTTP requests and `web_sys::fetch`
-/// for raw multipart operations.
+/// for batch delete and server-side copy.
 #[derive(Clone)]
 pub struct WorkerBackend;
 
-/// The byte length to wrap a streamed PUT body in, or `None` to forward the raw
+/// The byte length to wrap a streamed request body in, or `None` to forward the raw
 /// stream. Returns `None` for aws-chunked bodies (S3 sizes those from
 /// `x-amz-decoded-content-length`) and for bodies with no usable
 /// `Content-Length`.
@@ -60,6 +65,42 @@ fn new_fixed_length_stream(
     }
 }
 
+/// Most of an error body to read for its code. S3's are under 1 KiB; the bound
+/// is for a backend that answers an error with something large.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Longest to hold up an error response while reading its code. A body normally
+/// arrives with its headers; the bound is for a backend that stalls.
+const ERROR_CODE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The S3 error code in `response`'s body, read from a clone so the body still
+/// streams to the client. `None` if the body has no code, can't be read, or takes
+/// longer than [`ERROR_CODE_TIMEOUT`].
+async fn error_code(response: &web_sys::Response) -> Option<String> {
+    let read = pin!(read_error_code(response));
+    match future::select(read, Delay::from(ERROR_CODE_TIMEOUT)).await {
+        future::Either::Left((code, _)) => code,
+        future::Either::Right(_) => None,
+    }
+}
+
+async fn read_error_code(response: &web_sys::Response) -> Option<String> {
+    let mut chunks = worker::ByteStream::from(response.clone().ok()?.body()?);
+    let mut body = Vec::new();
+    // Stop at the code rather than the end of the body, so a backend that
+    // stalls after it does not hold up the response.
+    while body.len() < MAX_ERROR_BODY {
+        let Some(Ok(chunk)) = chunks.next().await else {
+            break;
+        };
+        body.extend_from_slice(&chunk);
+        if let Some(code) = error_code_from_xml(&body) {
+            return Some(code);
+        }
+    }
+    None
+}
+
 impl ProxyBackend for WorkerBackend {
     type ResponseBody = web_sys::Response;
     type Body = JsBody;
@@ -70,6 +111,8 @@ impl ProxyBackend for WorkerBackend {
         body: JsBody,
     ) -> Result<ForwardResponse<Self::ResponseBody>, ProxyError> {
         let js_body = body;
+        let is_head = request.method == http::Method::HEAD;
+        let can_fail_in_200 = request.can_fail_in_200();
 
         // Build web_sys::RequestInit.
         let init = web_sys::RequestInit::new();
@@ -88,7 +131,7 @@ impl ProxyBackend for WorkerBackend {
             init.set_cache(web_sys::RequestCache::NoStore);
         }
 
-        // For PUT: stream the body through without buffering it in WASM memory.
+        // For PUT and POST: stream the body through without buffering it in WASM memory.
         // A bare `ReadableStream` body makes the Workers runtime send the
         // subrequest with
         // `Transfer-Encoding: chunked` and *drop* `Content-Length` — which S3
@@ -98,7 +141,7 @@ impl ProxyBackend for WorkerBackend {
         // real `Content-Length`. aws-chunked bodies are sized by S3 from
         // `x-amz-decoded-content-length` and keep their chunk framing, so those
         // pass through raw.
-        if request.method == http::Method::PUT {
+        if matches!(request.method, http::Method::PUT | http::Method::POST) {
             if let Some(stream) = js_body.stream() {
                 match fixed_body_length(&request.headers) {
                     Some(len) => {
@@ -143,11 +186,22 @@ impl ProxyBackend for WorkerBackend {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
 
+        let error_code = if can_fail_in_200 {
+            // No timeout: S3 can take minutes to finish a completion, and only
+            // then says whether it failed.
+            read_error_code(&backend_ws).await
+        } else if status >= 400 && !is_head {
+            error_code(&backend_ws).await
+        } else {
+            None
+        };
+
         Ok(ForwardResponse {
             status,
             headers,
             body: backend_ws,
             content_length,
+            error_code,
         })
     }
 
